@@ -1,0 +1,6 @@
+[
+  {"id":"football","name":"ESPN Football","entry":"Football","version":1,"shared":["FeedKt"]},
+  {"id":"sports","name":"Gulf Sports","entry":"Sports","version":1,"shared":[]},
+  {"id":"oscar","name":"OS TV","entry":"Oscar","version":1,"shared":["Feed","FeedKt"]},
+  {"id":"yacine","name":"YacineTV","entry":"Yacine","version":1,"shared":["Feed","FeedKt"]}
+]
