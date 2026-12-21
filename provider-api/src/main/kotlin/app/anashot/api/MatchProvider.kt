@@ -1,7 +1,7 @@
 package app.anashot.api
 
 /** Published JVM contract. Providers compile against this jar without bundling it. */
-const val PROVIDER_API = 1
+const val PROVIDER_API = 2
 
 interface MatchProvider {
     val id: String
@@ -26,10 +26,14 @@ data class Match(
     val endUtc: Long? = null,
     val status: Status = Status.UNKNOWN,
     val minute: Int? = null,
-    val fixtureId: String? = null
+    val fixtureId: String? = null,
+    val channel: String? = null,
+    val commentary: String? = null,
+    val leagueLogoUrl: String? = null,
+    val hasStream: Boolean = true
 )
 
-enum class Format { HLS, DASH }
+enum class Format { HLS, DASH, MP4, AUTO }
 
 /** Keep transient playback data in memory. Headers apply only to the stream's origin. */
 data class Stream(

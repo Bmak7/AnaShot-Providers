@@ -34,7 +34,7 @@ def validate(manifest, assets):
         if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", ident) or ident in seen:
             raise ValueError(f"Invalid or duplicate provider ID {ident}")
         seen.add(ident)
-        if not 1 <= len(item["name"]) <= 80 or item["version"] <= 0 or item["api"] != 1:
+        if not 1 <= len(item["name"]) <= 80 or item["version"] <= 0 or item["api"] != 2:
             raise ValueError(f"Invalid provider metadata for {ident}")
         if item["minSdk"] < 24 or not isinstance(item["revoked"], bool):
             raise ValueError(f"Invalid platform or revocation for {ident}")

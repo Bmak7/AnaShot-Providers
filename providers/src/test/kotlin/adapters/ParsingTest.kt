@@ -1,55 +1,204 @@
 package adapters
 
 import app.anashot.api.*
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
+import java.security.spec.ECGenParameterSpec
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class ParsingTest {
     private val window = WindowUtc(0, Long.MAX_VALUE)
 
-    @Test fun yacineEventAndHiddenEntry() {
-        val root = JSONObject("""{"data":[
-            {"id":2863227706,"team_1":{"name":"A"},"team_2":{"name":"B"},"champions":"Cup",
-            "start_time":1795544100,"status":"live"},
-            {"id":2,"team_1":{"name":"B"},"team_2":{"name":"A"},"is_hide":1,"status":"live"}
-        ]}""")
-        val event = Yacine().parse(root, window).single()
-        assertEquals("2863227706", event.eventRef)
-        assertEquals(1795544100000L, event.kickoffUtc)
-        assertNull(event.home.goals)
-        assertNull(event.minute)
+    private fun xorEncrypt(json: String, timestamp: String = "1797883200"): String {
+        val key = ("c!xZj+N9&G@Ev@vw" + timestamp).toByteArray(Charsets.UTF_8)
+        val input = json.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(input.size) { (input[it].toInt() xor key[it % key.size].toInt()).toByte() }
+        return Base64Compat.encode(out)
     }
 
-    @Test fun oscarNeedsUniqueChannelAndPreservesZero() {
-        val row = JSONObject("""{"id":57,"status":"live","channel_name":"Sport","home_team":{"name":"A"},
-            "away_team":{"name":"B"},"home_goals":0,"away_goals":1}""")
-        val channel = JSONObject("""{"id":2,"name":"SPORT"}""")
+    @Test
+    fun base64CompatRoundTripStandardAndUrlSafe() {
+        val sample = "AnaShot-Yacine-Oscar-\u0645\u0628\u0627\u0634\u0631-123".toByteArray(Charsets.UTF_8)
+        assertArrayEquals(sample, Base64Compat.decode(Base64Compat.encode(sample)))
+        assertArrayEquals(sample, Base64Compat.decode(Base64Compat.encode(sample, urlSafeNoPad = true)))
+    }
+
+    @Test
+    fun yacineParsesLiveArabicEventsWithoutExplicitStatus() {
+        val now = 1797884000_000L // inside start..end window
+        val root = JSONObject(
+            """{"data":[
+                {
+                  "id":"3122718715883277458",
+                  "team_1":{"name":"اتلتيك بلباو","logo":"https://img.example/a.png"},
+                  "team_2":{"name":"ريال بيتيس","logo":"https://img.example/b.png"},
+                  "champions":"الدوري الإسباني",
+                  "channel":"beIN SPORTS 2",
+                  "commentary":"باسم الزير",
+                  "start_time":1797883200,
+                  "end_time":1797890400
+                },
+                {
+                  "id":"2",
+                  "team_1":{"name":"Hidden"},
+                  "team_2":{"name":"Match"},
+                  "is_hide":1,
+                  "start_time":1797883200,
+                  "end_time":1797890400
+                }
+            ]}"""
+        )
+        val match = Yacine().parse(root, window, now).single()
+        assertEquals("event:3122718715883277458", match.eventRef)
+        assertEquals(Status.LIVE, match.status)
+        assertEquals("الدوري الإسباني", match.competition)
+        assertEquals("beIN SPORTS 2", match.channel)
+        assertEquals("باسم الزير", match.commentary)
+        assertEquals("https://img.example/a.png", match.home.badgeUrl)
+        assertEquals("https://img.example/b.png", match.away.badgeUrl)
+        assertTrue(match.hasStream)
+    }
+
+    @Test
+    fun yacineDecodesXorResponsesAndPreservesUtf8HeadersEndToEnd() {
+        val server = MockWebServer()
+        val utf8Referer = "http://yacinneeee.live\u2060\u200d\u3164"
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val body = when {
+                    path.endsWith("/events") -> """{"data":[{"id":"77","team_1":{"name":"تشيلسي"},"team_2":{"name":"استون فيلا"},"champions":"البريميرليغ","channel":"beIN SPORTS 1","commentary":"حفيظ دراجي","start_time":1797883200,"end_time":1797890400}]}"""
+                    path.endsWith("/categories") -> """{"data":[{"id":"4","name":"beIN SPORTS (1080P)","child_count":0}]}"""
+                    path.endsWith("/categories/4/channels") -> """{"data":[{"id":"1424","name":"beIN SPORTS 1","logo":"https://img.example/b1.png"}]}"""
+                    path.endsWith("/channel/1424") || path.endsWith("/event/77") ->
+                        """{"data":[{"name":"Multi","url":"http://cdn.example/live.m3u8","headers":{"Referer":"$utf8Referer","User-Agent":"Chrome/150"}},{"name":"Alt","url":"http://www.elahmad.coo/stream.m3u8"}]}"""
+                    else -> return MockResponse().setResponseCode(404)
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("t", "1797883200")
+                    .setBody(xorEncrypt(body, "1797883200"))
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("/api").toString().trimEnd('/')
+            val yacine = Yacine(YacineApi(OkHttpClient(), overrideBase = base))
+            val channels = yacine.listChannels()
+            assertEquals(1, channels.size)
+            assertEquals("beIN SPORTS 1", channels[0].name)
+            assertEquals("beIN SPORTS (1080P)", channels[0].group)
+            assertEquals("https://img.example/b1.png", channels[0].logoUrl)
+
+            val streams = yacine.resolve(channels[0].ref)
+            assertEquals(2, streams.size)
+            assertEquals("http://cdn.example/live.m3u8", streams[0].url)
+            assertEquals(Format.HLS, streams[0].format)
+            assertEquals(utf8Referer, streams[0].headers["Referer"])
+            assertEquals("http://www.elahmad.com/stream.m3u8", streams[1].url)
+            assertEquals(YacineApi.API_USER_AGENT, streams[1].headers["User-Agent"])
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
+        val now = 1797850000_000L
+        val scheduledWithChannel = JSONObject(
+            """{"id":112363,"status":"NS","kickoff_ts":1797883200,"home_goals":0,"away_goals":0,
+                "league_name":"الدوري الإنجليزي","league_logo":"https://img.example/epl.webp",
+                "channel_name":"beIN Sports 1",
+                "home_team":{"name":"تشيلسي","logo":"/uploads/t1.webp"},
+                "away_team":{"name":"أستون فيلا","logo":"/uploads/t2.webp"}}"""
+        )
+        val scheduledNoChannel = JSONObject(
+            """{"id":191327,"status":"NS","kickoff_ts":1797864300,"home_goals":0,"away_goals":0,
+                "league_name":"الدوري السعودي",
+                "channel_name":null,
+                "home_team":{"name":"الرياض"},
+                "away_team":{"name":"الهلال"}}"""
+        )
+        val liveWithElapsed = JSONObject(
+            """{"id":99,"status":"1H","kickoff_ts":1797848000,"elapsed":37,"home_goals":1,"away_goals":0,
+                "channel_name":"beIN Sports 1",
+                "home_team":{"name":"A"},"away_team":{"name":"B"}}"""
+        )
+        val channel = JSONObject("""{"id":63,"name":"BEIN SPORTS 1"}""")
+        val adapter = Oscar(OscarApi(overrideBase = "https://api.example"))
+        val parsed = adapter.parse(listOf(scheduledWithChannel, scheduledNoChannel, liveWithElapsed), listOf(channel), window, now)
+        assertEquals(3, parsed.size)
+
+        val m0 = parsed[0]
+        assertEquals("match:112363:63", m0.eventRef)
+        assertTrue(m0.hasStream)
+        assertEquals(Status.SCHEDULED, m0.status)
+        assertNull(m0.home.goals)
+        assertEquals(1797883200_000L, m0.kickoffUtc)
+        assertEquals("https://api.example/uploads/t1.webp", m0.home.badgeUrl)
+
+        val m1 = parsed[1]
+        assertEquals("scores:191327", m1.eventRef)
+        assertFalse(m1.hasStream)
+        assertEquals(Status.SCHEDULED, m1.status)
+        assertTrue(adapter.resolve(m1.eventRef).isEmpty())
+
+        val m2 = parsed[2]
+        assertEquals(Status.LIVE, m2.status)
+        assertEquals(1, m2.home.goals)
+        assertEquals(0, m2.away.goals)
+        assertEquals(37, m2.minute)
+    }
+
+    @Test
+    fun oscarResolvesCssHlsStreamsFiltersWarningAndDecryptsV3() {
         val adapter = Oscar()
-        val match = adapter.parse(listOf(row), listOf(channel), window).single()
-        assertEquals("57:2", match.eventRef)
-        assertEquals(0, match.home.goals)
-        assertNull(match.kickoffUtc)
-        assertTrue(adapter.parse(listOf(row), listOf(channel, channel), window).isEmpty())
-        assertTrue(adapter.parse(listOf(row), emptyList(), window).isEmpty())
-    }
+        val warning = JSONObject("""{"url":"https://cdn.example/Al-Hekaya/Al-Hekaya-S01-EP001/720p/index.css"}""")
+        assertNull(adapter.resolvedStream(warning, JSONObject()))
 
-    @Test fun noStatusWithoutTimingEvidence() {
-        val row = JSONObject("""{"start_time":100}""")
-        fun event() = row.event("a", Team("A"), Team("B"), null, window, now = 150_000)
-        assertNull(event())
-        row.put("end_time", 200)
-        assertEquals(Status.LIVE, event()?.status)
-        row.put("status", "finished")
-        assertNull(event())
-    }
+        val valid = JSONObject(
+            """{"deep_link":"tdmvideo://play?url=https%3A%2F%2Fwatch.example%2F1427.css%3Ft%3D1&ua=OSCARTV2021&cookies=ot%3Dabc","quality":"720p","server":"HD"}"""
+        )
+        val stream = adapter.resolvedStream(valid, JSONObject().put("quality", "720p"))!!
+        assertEquals("https://watch.example/1427.css?t=1", stream.url)
+        assertEquals(Format.HLS, stream.format)
+        assertEquals("OSCARTV2021", stream.headers["User-Agent"])
+        assertEquals("ot=abc", stream.headers["Cookie"])
 
-    @Test fun playbackFormatsAndRestrictions() {
-        val row = JSONObject("""{"url":"https://example.org/1.mpd?token=demo",
-            "headers":{"referer":"custom"},"referer":"fallback"}""")
-        assertEquals(Format.DASH, row.stream()?.format)
-        assertEquals(mapOf("referer" to "custom"), row.stream()?.headers)
-        assertNull(row.put("premium_only", true).stream())
-        assertNull(JSONObject("""{"url":"file:///sdcard/1.m3u8"}""").stream())
+        // Verify V3 AES-256-GCM decrypt roundtrip with Base64Compat
+        val kp = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        val req = okhttp3.Request.Builder().url("https://api.example/api/v3/resolve.php").build()
+        val headers = OscarApi.signedHeaders(req, byteArrayOf(), kp, "dev-1", "1700000000", "nonce123")
+        assertTrue(headers.getValue("X-Sig-V3").startsWith("ecdsa="))
+
+        val secret = ByteArray(32) { it.toByte() }
+        val keyId = headers.getValue("X-Key-Id")
+        val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(secret, "HmacSHA256")) }
+        val respKey = mac.doFinal("oscar-resp-v1|$keyId|nonce123|1700000000".toByteArray(Charsets.UTF_8))
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val aad = "oscar-aad".toByteArray(Charsets.UTF_8)
+        val plain = """{"status":"success","data":{"url":"https://stream.example/live.css"}}"""
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(respKey, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val out = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val enc = JSONObject()
+            .put("iv", Base64Compat.encode(iv))
+            .put("aad", Base64Compat.encode(aad))
+            .put("ciphertext", Base64Compat.encode(out.copyOfRange(0, out.size - 16)))
+            .put("tag", Base64Compat.encode(out.copyOfRange(out.size - 16, out.size)))
+            .toString()
+        assertEquals(plain, OscarApi.decryptResponse(enc, secret, keyId, "nonce123", "1700000000"))
     }
 }

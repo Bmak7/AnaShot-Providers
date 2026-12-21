@@ -42,7 +42,7 @@ def build(revision, key):
         path = output / (item["id"] + ".jar")
         package(item, path)
         items.append(dict(id=item["id"], name=item["name"], version=item["version"],
-                          api=1, minSdk=24, className="adapters." + item["entry"],
+                          api=2, minSdk=24, className="adapters." + item["entry"],
                           url=f"{BASE}{tag}/{path.name}", sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                           revoked=item.get("revoked", False)))
     manifest = dict(schema=1, revision=revision, expiresUtc=int(time.time() * 1000) + 180 * 86400000,
