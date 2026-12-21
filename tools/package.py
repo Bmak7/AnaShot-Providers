@@ -27,7 +27,8 @@ def package(item, out):
                         "--classpath", root / "provider-api/build/libs/provider-api.jar",
                         "--output", folder, *files], check=True)
         dex = (Path(folder) / "classes.dex").read_bytes()
-        if b"127.0.0.1:18731/" + item["id"].encode() in dex:
+        test_paths = {item["id"], item["entry"].lower()}
+        if any(b"127.0.0.1:18731/" + path.encode() in dex for path in test_paths):
             raise ValueError("Local test endpoints cannot be published")
         with zipfile.ZipFile(out, "w") as jar:
             jar.writestr(zipfile.ZipInfo("classes.dex"), dex)
@@ -50,6 +51,23 @@ def build(revision, key):
     validate(manifest, output)
     payload = json.dumps(manifest, indent=2).encode()
     (output / "manifest.json").write_bytes(payload)
+    # Ship the exact provider source/build inputs with every binary catalog.
+    # Explicit paths exclude local credentials, caches and signing keys.
+    source_files = [root / name for name in (
+        "README.md", "THIRD_PARTY_NOTICES.md", "extensions.json", "catalog.pub",
+        "settings.gradle.kts", "build.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat",
+        "provider-api/build.gradle.kts", "providers/build.gradle.kts",
+        "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
+        "tools/package.py", "tools/sign_catalog.py")]
+    for folder in ("provider-api/src", "providers/src", "licenses"):
+        source_files.extend(path for path in (root / folder).rglob("*") if path.is_file())
+    with zipfile.ZipFile(output / f"{tag}-source.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(source_files):
+            data = path.read_bytes()
+            if any(b"-----BEGIN " + label + b"-----" in data for label in
+                   (b"PRIVATE KEY", b"RSA PRIVATE KEY", b"EC PRIVATE KEY", b"OPENSSH PRIVATE KEY")):
+                raise ValueError("Private key in source input")
+            archive.writestr(path.relative_to(root).as_posix(), data)
     if key:
         public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
         if public != base64.b64decode((root / "catalog.pub").read_text()):

@@ -13,7 +13,7 @@ dependencies {
 
 val generated = layout.buildDirectory.dir("generated/config")
 val config = tasks.register("adapterConfig") {
-    val bases = listOf("yacine", "oscar").associateWith {
+    val bases = listOf("yacine", "oscar", "genral").associateWith {
         providers.gradleProperty(it + "Base").orElse("")
     }
     inputs.properties(bases)
@@ -31,3 +31,11 @@ val config = tasks.register("adapterConfig") {
 }
 kotlin.sourceSets["main"].kotlin.srcDir(generated)
 tasks.named("compileKotlin") { dependsOn(config) }
+
+tasks.register<JavaExec>("genralSmoke") {
+    description = "Probe GENRAL TV live catalogs and resolve a supported stream without logging playback URLs."
+    group = "verification"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("adapters.GenralSmoke")
+}
