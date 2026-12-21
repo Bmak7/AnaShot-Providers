@@ -54,19 +54,18 @@ internal class YacineRouting(
         }
         val preferredScheme = if (PLAYBACK_PATH.matches(path.trim('/'))) config.playbackScheme else config.catalogScheme
         val fallbackScheme = if (preferredScheme == "http") "https" else "http"
-        val primary = candidates.mapNotNull { base ->
-            val builder = base.toHttpUrlOrNull()?.newBuilder() ?: return@mapNotNull null
-            builder.scheme(preferredScheme).port(if (preferredScheme == "https") 443 else 80)
-            config.host?.let { builder.host(it) }
-            builder.build().toString().trimEnd('/')
-        }
-        val secondary = candidates.mapNotNull { base ->
-            val builder = base.toHttpUrlOrNull()?.newBuilder() ?: return@mapNotNull null
-            builder.scheme(fallbackScheme).port(if (fallbackScheme == "https") 443 else 80)
-            config.host?.let { builder.host(it) }
-            builder.build().toString().trimEnd('/')
-        }
-        return (primary + secondary).distinct()
+        return candidates.flatMap { base ->
+            val parsed = base.toHttpUrlOrNull() ?: return@flatMap emptyList()
+            listOf(preferredScheme, fallbackScheme).map { scheme ->
+                parsed.newBuilder()
+                    .scheme(scheme)
+                    .port(if (scheme == "https") 443 else 80)
+                    .apply { config.host?.let { host(it) } }
+                    .build()
+                    .toString()
+                    .trimEnd('/')
+            }
+        }.distinct()
     }
 
     private data class Config(

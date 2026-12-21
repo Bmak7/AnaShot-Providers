@@ -17,10 +17,10 @@ Use JDK 17, Python 3, Android SDK platform 35 and build-tools 35.0.0 with `ANDRO
 
 ```sh
 ./gradlew :providers:test
-python3 tools/package.py 2
+python3 tools/package.py 3
 ```
 
-The unsigned build writes JARs and a human-readable manifest to `build/catalog-2/`. Each revision uses a fresh directory. Only signed catalogs are installable. The host provides Kotlin, OkHttp, Android JSON and the [v2 API](provider-api/src/main/kotlin/app/anashot/api) at runtime. Keep that API in sync with AnaShot.
+The unsigned build writes JARs and a human-readable manifest to `build/catalog-3/`. Each revision uses a fresh directory. Only signed catalogs are installable. The host provides Kotlin, OkHttp, Android JSON and the [v2 API](provider-api/src/main/kotlin/app/anashot/api) at runtime. Keep that API in sync with AnaShot.
 
 1. Add a public class in `providers/src/main/kotlin/adapters` with a no-argument constructor, a stable ID, positive version and offline self-test. Implement `MatchProvider`, `ChannelProvider`, `ChannelsOnly`, `ScoresOnly`, or `StatefulProvider`. Return opaque playback references.
 2. Register the entry point in [extensions.json](extensions.json). Include any shared top-level classes in its package list. Add tests and bump every affected version whenever the packaged bytes change.

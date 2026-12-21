@@ -1,7 +1,11 @@
 package adapters
 
 import app.anashot.api.*
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -82,7 +86,7 @@ class ParsingTest {
                     path.endsWith("/categories") -> """{"data":[{"id":"4","name":"beIN SPORTS (1080P)","child_count":0}]}"""
                     path.endsWith("/categories/4/channels") -> """{"data":[{"id":"1424","name":"beIN SPORTS 1","logo":"https://img.example/b1.png"}]}"""
                     path.endsWith("/channel/1424") || path.endsWith("/event/77") ->
-                        """{"data":[{"name":"Multi","url":"http://cdn.example/live.m3u8","headers":{"Referer":"$utf8Referer","User-Agent":"Chrome/150"}},{"name":"Alt","url":"http://www.elahmad.coo/stream.m3u8"}]}"""
+                        """{"data":[{"name":"Multi","format":"custom_live","expires":3600,"url":"http://cdn.example/live.m3u8","headers":{"Referer":"$utf8Referer","User-Agent":"Chrome/150"}},{"name":"Alt","url":"http://www.elahmad.coo/stream.m3u8"}]}"""
                     else -> return MockResponse().setResponseCode(404)
                 }
                 return MockResponse()
@@ -111,6 +115,35 @@ class ParsingTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun yacineRoutingTriesFallbackSchemeOnPrimaryHostBeforeDeadHosts() {
+        val routing = YacineRouting(
+            OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"schema_version":1,"revision":2,"api_host":null,"api_scheme":"http","catalog_scheme":"https","playback_scheme":"http","refresh_seconds":60}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }.build()
+        )
+        val ordered = routing.bases(listOf("https://def60.example/api", "https://dead.example/api"), "/channel/123")
+        assertEquals(
+            listOf(
+                "http://def60.example/api",
+                "https://def60.example/api",
+                "http://dead.example/api",
+                "https://dead.example/api"
+            ),
+            ordered
+        )
     }
 
     @Test

@@ -4,7 +4,7 @@ import app.anashot.api.*
 import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.util.Collections
-import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
 class Yacine private constructor(
@@ -16,8 +16,13 @@ class Yacine private constructor(
     constructor(base: String = yacineBase) : this(base.trimEnd('/'), YacineApi(overrideBase = base.trimEnd('/').ifBlank { null }))
     internal constructor(api: YacineApi) : this("", api)
 
+    @Volatile
+    private var cachedChannels: List<Channel> = emptyList()
+    @Volatile
+    private var channelsLoadedAt: Long = 0L
+
     override val id: String = "yacine"
-    override val version: Int = 2
+    override val version: Int = 3
     override val configured: Boolean = true
 
     override fun withEndpoint(httpsBase: String): MatchProvider {
@@ -54,31 +59,49 @@ class Yacine private constructor(
         }
 
     override fun listChannels(): List<Channel> {
+        val now = System.currentTimeMillis()
+        if (cachedChannels.isNotEmpty() && now - channelsLoadedAt < CHANNEL_CACHE_TTL_MS) {
+            return cachedChannels
+        }
         val categoriesRoot = api.get("/categories") ?: throw IllegalStateException("YacineTV categories unavailable")
         val topCategories = categoriesRoot.optJSONArray("data")?.rows().orEmpty()
         if (topCategories.isEmpty()) return emptyList()
 
         val seen = Collections.synchronizedSet(mutableSetOf<String>())
-        val pool = Executors.newFixedThreadPool(4)
+        val pool = Executors.newCachedThreadPool()
         try {
             fun visit(row: JSONObject, depth: Int): List<Channel> {
                 val catId = row.idString("id") ?: return emptyList()
                 if (depth >= 5 || row.flag("is_hide") || !seen.add(catId)) return emptyList()
                 val childCount = row.optInt("child_count", 0)
-                if (childCount > 0) {
-                    val children = api.get("/categories/$catId")?.optJSONArray("data")?.rows().orEmpty()
-                    if (children.isNotEmpty()) {
-                        return children.flatMap { visit(it, depth + 1) }
+                if (childCount == 0) {
+                    val channelsRoot = api.get("/categories/$catId/channels")
+                    val direct = channelsRoot?.let { channels(it, row.text("name")) }.orEmpty()
+                    if (direct.isNotEmpty()) return direct
+                }
+                val children = api.get("/categories/$catId")?.optJSONArray("data")?.rows().orEmpty()
+                if (children.isNotEmpty()) {
+                    val nestedFutures = children.map { child ->
+                        CompletableFuture.supplyAsync({ visit(child, depth + 1) }, pool)
                     }
+                    val nested = nestedFutures.flatMap { runCatching { it.join() }.getOrDefault(emptyList()) }
+                    if (nested.isNotEmpty() || childCount == 0) return nested
                 }
                 val channelsRoot = api.get("/categories/$catId/channels") ?: return emptyList()
                 return channels(channelsRoot, row.text("name"))
             }
 
-            val tasks = topCategories.map { row -> Callable { visit(row, 0) } }
-            return pool.invokeAll(tasks)
-                .flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
+            val topFutures = topCategories.map { row ->
+                CompletableFuture.supplyAsync({ visit(row, 0) }, pool)
+            }
+            val result = topFutures
+                .flatMap { runCatching { it.join() }.getOrDefault(emptyList()) }
                 .distinctBy { it.ref }
+            if (result.isNotEmpty()) {
+                cachedChannels = result
+                channelsLoadedAt = System.currentTimeMillis()
+            }
+            return result
         } finally {
             pool.shutdownNow()
         }
@@ -104,5 +127,9 @@ class Yacine private constructor(
         return array.rows()
             .mapNotNull { it.stream(defaultUserAgent = YacineApi.API_USER_AGENT) }
             .distinctBy { it.url to it.headers }
+    }
+
+    companion object {
+        private const val CHANNEL_CACHE_TTL_MS = 45_000L
     }
 }

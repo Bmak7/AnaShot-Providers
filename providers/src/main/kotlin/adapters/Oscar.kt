@@ -28,7 +28,7 @@ class Oscar private constructor(
     private var storageDir: File? = null
 
     override val id: String = "oscar"
-    override val version: Int = 2
+    override val version: Int = 3
     override val configured: Boolean = true
 
     override fun initStorage(directory: File) {

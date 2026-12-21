@@ -13,7 +13,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
@@ -28,9 +27,9 @@ internal class YacineApi(
 ) {
     private val client = baseClient.newBuilder()
         .cookieJar(CookieJar.NO_COOKIES)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -39,10 +38,8 @@ internal class YacineApi(
 
     private val routing = YacineRouting(client, routingConfigUrl)
     private val configLock = Any()
-    private val requests = Semaphore(4)
-    private val failedHosts = ConcurrentHashMap<String, Long>()
+    private val requests = Semaphore(6)
     private var configuredBase: String = DEFAULT_BASE
-    private var tvConfiguredBase: String? = null
     private var syncedAt = 0L
     private var lastSyncSucceeded = false
     private var etag: String? = null
@@ -55,15 +52,9 @@ internal class YacineApi(
         val bases = if (override != null) {
             listOfNotNull(normalizeBase(override))
         } else {
-            val (primary, secondary) = syncConfig()
-            val rawCandidates = listOfNotNull(primary, secondary, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE)
-            val all = routing.bases(rawCandidates, path)
-            val now = System.currentTimeMillis()
-            val healthy = all.filter { base ->
-                val host = base.toHttpUrlOrNull()?.host ?: return@filter true
-                now - (failedHosts[host] ?: 0L) >= HOST_COOLDOWN_MS
-            }
-            (healthy + all).distinct()
+            val discovered = syncConfig()
+            val rawCandidates = listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE)
+            routing.bases(rawCandidates, path)
         }
         requests.acquire()
         try {
@@ -80,12 +71,11 @@ internal class YacineApi(
                         val body = response.body?.string().orEmpty()
                         val json = decodeResponse(body, response.header("t").orEmpty()) ?: return@use
                         if (json.optJSONArray("data") == null && json.optJSONArray("links") == null) return@use
-                        base.toHttpUrlOrNull()?.host?.let { failedHosts.remove(it) }
                         activeBaseUrl = base
                         return json
                     }
                 } catch (_: IOException) {
-                    base.toHttpUrlOrNull()?.host?.let { failedHosts[it] = System.currentTimeMillis() }
+                    // Try next scheme/mirror candidate
                 }
             }
             return null
@@ -107,17 +97,17 @@ internal class YacineApi(
         return parse(String(decoded, Charsets.UTF_8))
     }
 
-    private fun syncConfig(): Pair<String, String?> = synchronized(configLock) {
+    private fun syncConfig(): String = synchronized(configLock) {
         val ttl = if (lastSyncSucceeded) CONFIG_TTL_MS else FAILURE_TTL_MS
         if (syncedAt > 0L && System.currentTimeMillis() - syncedAt < ttl) {
-            return@synchronized configuredBase to tvConfiguredBase
+            return@synchronized configuredBase
         }
         syncedAt = System.currentTimeMillis()
         lastSyncSucceeded = false
         repeat(2) {
             val session = installation?.takeIf { it.expiresAt > System.currentTimeMillis() }
                 ?: registerInstallation()?.also { installation = it }
-                ?: return@synchronized configuredBase to tvConfiguredBase
+                ?: return@synchronized configuredBase
             val payload = JSONObject().apply {
                 put("appVersion", "3.4")
                 put(
@@ -153,26 +143,25 @@ internal class YacineApi(
                     }
                     if (response.code == 304) {
                         lastSyncSucceeded = true
-                        return@synchronized configuredBase to tvConfiguredBase
+                        return@synchronized configuredBase
                     }
-                    if (!response.isSuccessful) return@synchronized configuredBase to tvConfiguredBase
+                    if (!response.isSuccessful) return@synchronized configuredBase
                     val body = response.body?.string().orEmpty()
                     val json = runCatching { JSONObject(body) }.getOrNull()
-                        ?: return@synchronized configuredBase to tvConfiguredBase
+                        ?: return@synchronized configuredBase
                     response.header("ETag")?.let { etag = it }
                     if (json.text("state") == "UPDATE") {
                         val entries = json.optJSONObject("entries")
                         entries?.text("defaults")?.let { normalizeBase(it) }?.let { configuredBase = it }
-                        entries?.text("tv_defaults")?.let { normalizeBase(it) }?.let { tvConfiguredBase = it }
                     }
                     lastSyncSucceeded = true
-                    return@synchronized configuredBase to tvConfiguredBase
+                    return@synchronized configuredBase
                 }
             } catch (_: IOException) {
-                return@synchronized configuredBase to tvConfiguredBase
+                return@synchronized configuredBase
             }
         }
-        configuredBase to tvConfiguredBase
+        configuredBase
     }
 
     private fun registerInstallation(): Installation? {
@@ -234,7 +223,6 @@ internal class YacineApi(
         const val API_USER_AGENT = "okhttp/4.12.0"
         private const val CONFIG_TTL_MS = 30 * 60_000L
         private const val FAILURE_TTL_MS = 30_000L
-        private const val HOST_COOLDOWN_MS = 180_000L
         private const val PROJECT_ID = "ycntv-7a08e"
         private const val PROJECT_NUMBER = "692330584196"
         private const val APP_ID = "1:692330584196:android:68ea9f0c920aa17904cad1"

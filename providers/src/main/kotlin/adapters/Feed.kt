@@ -144,7 +144,7 @@ internal fun isAllowedStreamUrl(url: String): Boolean {
     return parsed.scheme.equals("https", true) || parsed.scheme.equals("http", true)
 }
 
-internal fun detectStreamFormat(formatHint: String?, url: String, isHlsFlag: Boolean = false): Format? {
+internal fun detectStreamFormat(formatHint: String?, url: String, isHlsFlag: Boolean = false): Format {
     val path = url.substringBefore('#').substringBefore('?').lowercase(Locale.ROOT)
     val hint = formatHint?.trim()?.lowercase(Locale.ROOT).orEmpty()
     return when {
@@ -156,8 +156,7 @@ internal fun detectStreamFormat(formatHint: String?, url: String, isHlsFlag: Boo
         }
         url.contains("m3u8", ignoreCase = true) -> Format.HLS
         url.contains("mpd", ignoreCase = true) -> Format.DASH
-        hint.isEmpty() -> Format.AUTO
-        else -> null
+        else -> Format.AUTO
     }
 }
 
@@ -166,12 +165,13 @@ internal fun JSONObject.stream(meta: JSONObject = this, defaultUserAgent: String
     val rawUrl = text("url")?.replace("www.elahmad.coo", "www.elahmad.com") ?: return null
     if (!isAllowedStreamUrl(rawUrl)) return null
     val format = detectStreamFormat(text("format"), rawUrl, optInt("is_hls", 0) == 1 || meta.optInt("is_hls", 0) == 1)
-        ?: return null
     val headers = linkedMapOf<String, String>()
     optJSONObject("headers")?.let { obj ->
         for (name in obj.keys()) {
-            val value = obj.opt(name) as? String
-            if (!value.isNullOrBlank()) headers[name] = value
+            if (!obj.isNull(name)) {
+                val value = obj.opt(name)?.toString()?.trim()
+                if (!value.isNullOrBlank()) headers[name] = value
+            }
         }
     }
     fun fallback(name: String, value: String?) {
@@ -179,13 +179,15 @@ internal fun JSONObject.stream(meta: JSONObject = this, defaultUserAgent: String
     }
     fallback("Referer", meta.text("referer") ?: meta.text("referrer"))
     fallback("User-Agent", meta.text("user_agent") ?: defaultUserAgent)
+    // Only treat "expires" as an absolute Unix timestamp if it is >= year 2001 (prevents TTL seconds like 3600 from looking expired).
+    val expiresUtc = time("expires")?.takeIf { it >= 1_000_000_000_000L }
     return Stream(
         url = rawUrl,
         format = format,
         quality = meta.text("quality") ?: meta.text("name"),
         commentary = meta.text("commentary"),
         headers = headers,
-        expiresUtc = time("expires")
+        expiresUtc = expiresUtc
     )
 }
 
