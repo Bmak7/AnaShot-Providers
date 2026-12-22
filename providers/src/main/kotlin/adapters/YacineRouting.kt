@@ -26,7 +26,10 @@ internal class YacineRouting(
     private var lastAttempt: Long? = null
     private var config = Config()
 
-    fun bases(candidates: List<String>, path: String): List<String> = synchronized(lock) {
+    fun bases(candidates: List<String>, path: String): List<String> =
+        bases(candidates, playback = PLAYBACK_PATH.matches(path.trim('/')))
+
+    fun bases(candidates: List<String>, playback: Boolean): List<String> = synchronized(lock) {
         val now = clock()
         if (lastAttempt == null || now - lastAttempt!! >= config.refreshSeconds * 1000L) {
             lastAttempt = now
@@ -52,7 +55,7 @@ internal class YacineRouting(
                 // Keep the last valid routing during a config outage.
             }
         }
-        val preferredScheme = if (PLAYBACK_PATH.matches(path.trim('/'))) config.playbackScheme else config.catalogScheme
+        val preferredScheme = if (playback) config.playbackScheme else config.catalogScheme
         val fallbackScheme = if (preferredScheme == "http") "https" else "http"
         return candidates.flatMap { base ->
             val parsed = base.toHttpUrlOrNull() ?: return@flatMap emptyList()

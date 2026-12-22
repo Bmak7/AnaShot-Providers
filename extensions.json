@@ -1,5 +1,5 @@
 [
-  {"id":"yacine","name":"YacineTV","entry":"Yacine","version":3,"shared":["YacineApi","YacineRouting","FeedKt","Base64Compat"]},
+  {"id":"yacine","name":"YacineTV","entry":"Yacine","version":4,"shared":["YacineApi","YacineRouting","FeedKt","Base64Compat"]},
   {"id":"oscar","name":"OS TV","entry":"Oscar","version":3,"shared":["OscarApi","FeedKt","Base64Compat"]},
   {"id":"genraltv","name":"GENRAL TV","entry":"Genral","version":1,"shared":["GenralApi","GenralResolver","FeedKt","Base64Compat"]}
 ]

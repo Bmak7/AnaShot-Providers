@@ -39,3 +39,11 @@ tasks.register<JavaExec>("genralSmoke") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("adapters.GenralSmoke")
 }
+
+tasks.register<JavaExec>("yacineSmoke") {
+    description = "Probe YacineTV live catalogs and resolve a supported stream without logging playback URLs."
+    group = "verification"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("adapters.YacineSmoke")
+}

@@ -22,16 +22,20 @@ def package(item, out):
     if {p.stem for p in files} < parts or not all((classes / (name + ".class")).exists() for name in parts):
         raise ValueError("Missing classes for " + item["id"])
     with TemporaryDirectory() as folder:
-        subprocess.run([sdk / "build-tools/35.0.0/d8", "--release", "--min-api", "24",
-                        "--lib", sdk / "platforms/android-35/android.jar",
-                        "--classpath", root / "provider-api/build/libs/provider-api.jar",
-                        "--output", folder, *files], check=True)
+        d8 = sdk / "build-tools/35.0.0" / ("d8.bat" if os.name == "nt" else "d8")
+        subprocess.run([str(d8), "--release", "--min-api", "24",
+                        "--lib", str(sdk / "platforms/android-35/android.jar"),
+                        "--classpath", str(root / "provider-api/build/libs/provider-api.jar"),
+                        "--output", folder, *(str(f) for f in files)], check=True)
         dex = (Path(folder) / "classes.dex").read_bytes()
         test_paths = {item["id"], item["entry"].lower()}
         if any(b"127.0.0.1:18731/" + path.encode() in dex for path in test_paths):
             raise ValueError("Local test endpoints cannot be published")
         with zipfile.ZipFile(out, "w") as jar:
-            jar.writestr(zipfile.ZipInfo("classes.dex"), dex)
+            info = zipfile.ZipInfo("classes.dex")
+            # Keep JAR bytes reproducible across Linux and Windows builders.
+            info.create_system = 3
+            jar.writestr(info, dex)
 
 
 def build(revision, key):

@@ -147,6 +147,80 @@ class ParsingTest {
     }
 
     @Test
+    fun yacineApiSeparatesCatalogAndPlaybackRemoteConfigApps() {
+        val seenPackages = mutableListOf<String>()
+        val seenUrls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            seenUrls += url
+            val pkg = req.header("X-Android-Package")
+            if (pkg != null) seenPackages += pkg
+            val (code, body, timestamp) = when {
+                url.contains("installations") -> Triple(
+                    200,
+                    """{"fid":"testfid123456789012345","authToken":{"token":"tok-$pkg","expiresIn":"3600s"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") && pkg == "ver3.ycntivi.off" -> Triple(
+                    200,
+                    """{"state":"UPDATE","entries":{"defaults":"cat.example/api"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") && pkg == "com.ytv.pronew" -> Triple(
+                    200,
+                    """{"state":"UPDATE","entries":{"defaults":"play.example/api"}}""",
+                    null
+                )
+                url.contains("yacine-config.json") -> Triple(
+                    200,
+                    """{"schema_version":1,"revision":3,"api_host":null,"api_scheme":"http","catalog_scheme":"https","playback_scheme":"http","refresh_seconds":60}""",
+                    null
+                )
+                url == "https://cat.example/api/events" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":"77","team_1":{"name":"A"},"team_2":{"name":"B"}}]}"""),
+                    "1797883200"
+                )
+                url == "http://play.example/api/channel/1424" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"name":"HD","url":"http://cdn.example/live.m3u8"}]}"""),
+                    "1797883200"
+                )
+                else -> Triple(404, "not found", null)
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message(if (code == 200) "OK" else "Not Found")
+                .apply { if (timestamp != null) header("t", timestamp) }
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val api = YacineApi(
+            baseClient = client,
+            routingConfigUrl = "https://routing.example/yacine-config.json",
+            installationsUrl = "https://fb.example/installations",
+            remoteConfigUrl = "https://fb.example/firebase:fetch"
+        )
+
+        val events = api.get("/events")
+        assertNotNull(events)
+        assertEquals("https://cat.example/api", api.activeBaseUrl)
+        assertTrue("ver3.ycntivi.off" in seenPackages)
+
+        val channel = api.get("/channel/1424")
+        assertNotNull(channel)
+        assertEquals("http://play.example/api", api.activePlaybackBaseUrl)
+        assertEquals("https://cat.example/api", api.activeBaseUrl)
+        assertTrue("com.ytv.pronew" in seenPackages)
+        assertTrue("https://cat.example/api/events" in seenUrls)
+        assertTrue("http://play.example/api/channel/1424" in seenUrls)
+    }
+
+    @Test
     fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
         val now = 1797850000_000L
         val scheduledWithChannel = JSONObject(

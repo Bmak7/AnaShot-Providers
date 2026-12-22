@@ -17,13 +17,15 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
- * Yacine TV API client with Firebase Remote Config discovery, YacineRouting scheme selection,
- * and Base64 + repeating-XOR (`BASE_KEY + t`) payload decryption.
+ * Yacine TV API client with dual Firebase Remote Config discovery (catalog + playback apps),
+ * YacineRouting scheme selection, and Base64 + repeating-XOR (`BASE_KEY + t`) payload decryption.
  */
 internal class YacineApi(
     baseClient: OkHttpClient = defaultClient(),
     private val overrideBase: String? = null,
-    routingConfigUrl: String = YacineRouting.CONFIG_URL
+    routingConfigUrl: String = YacineRouting.CONFIG_URL,
+    private val installationsUrl: String = INSTALLATIONS_URL,
+    private val remoteConfigUrl: String = REMOTE_CONFIG_URL
 ) {
     private val client = baseClient.newBuilder()
         .cookieJar(CookieJar.NO_COOKIES)
@@ -36,25 +38,61 @@ internal class YacineApi(
     var activeBaseUrl: String = DEFAULT_BASE
         private set
 
+    @Volatile
+    var activePlaybackBaseUrl: String = PLAYBACK_DEFAULT_BASE
+        private set
+
     private val routing = YacineRouting(client, routingConfigUrl)
-    private val configLock = Any()
+    private val catalogConfig = RemoteConfigState(CATALOG_APP)
+    private val playbackConfig = RemoteConfigState(PLAYBACK_APP)
     private val requests = Semaphore(6)
-    private var configuredBase: String = DEFAULT_BASE
-    private var syncedAt = 0L
-    private var lastSyncSucceeded = false
-    private var etag: String? = null
-    private var installation: Installation? = null
 
     private data class Installation(val fid: String, val token: String, val expiresAt: Long)
 
+    private data class RemoteConfigApp(
+        val appId: String,
+        val packageName: String,
+        val certificate: String,
+        val appVersion: String,
+        val appBuild: String,
+        val defaultBase: String,
+        val defaultScheme: String
+    )
+
+    private class RemoteConfigState(val app: RemoteConfigApp) {
+        val lock = Any()
+        @Volatile var configuredBase: String = app.defaultBase
+        var syncedAt = 0L
+        var lastSyncSucceeded = false
+        var etag: String? = null
+        var installation: Installation? = null
+    }
+
     fun get(path: String): JSONObject? {
+        val isPlayback = PLAYBACK_PATH.matches(path.trim('/'))
         val override = overrideBase?.takeIf { it.isNotBlank() }
         val bases = if (override != null) {
-            listOfNotNull(normalizeBase(override))
+            listOfNotNull(normalizeBase(override, if (isPlayback) "http" else "https"))
+        } else if (isPlayback) {
+            val discovered = syncConfig(playbackConfig)
+            routing.bases(
+                listOf(
+                    discovered,
+                    activePlaybackBaseUrl,
+                    PLAYBACK_DEFAULT_BASE,
+                    catalogConfig.configuredBase,
+                    activeBaseUrl,
+                    DEFAULT_BASE,
+                    FALLBACK_BASE
+                ),
+                playback = true
+            )
         } else {
-            val discovered = syncConfig()
-            val rawCandidates = listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE)
-            routing.bases(rawCandidates, path)
+            val discovered = syncConfig(catalogConfig)
+            routing.bases(
+                listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE),
+                playback = false
+            )
         }
         requests.acquire()
         try {
@@ -71,7 +109,7 @@ internal class YacineApi(
                         val body = response.body?.string().orEmpty()
                         val json = decodeResponse(body, response.header("t").orEmpty()) ?: return@use
                         if (json.optJSONArray("data") == null && json.optJSONArray("links") == null) return@use
-                        activeBaseUrl = base
+                        if (isPlayback) activePlaybackBaseUrl = base else activeBaseUrl = base
                         return json
                     }
                 } catch (_: IOException) {
@@ -97,19 +135,20 @@ internal class YacineApi(
         return parse(String(decoded, Charsets.UTF_8))
     }
 
-    private fun syncConfig(): String = synchronized(configLock) {
-        val ttl = if (lastSyncSucceeded) CONFIG_TTL_MS else FAILURE_TTL_MS
-        if (syncedAt > 0L && System.currentTimeMillis() - syncedAt < ttl) {
-            return@synchronized configuredBase
+    private fun syncConfig(state: RemoteConfigState): String = synchronized(state.lock) {
+        val ttl = if (state.lastSyncSucceeded) CONFIG_TTL_MS else FAILURE_TTL_MS
+        if (state.syncedAt > 0L && System.currentTimeMillis() - state.syncedAt < ttl) {
+            return@synchronized state.configuredBase
         }
-        syncedAt = System.currentTimeMillis()
-        lastSyncSucceeded = false
+        state.syncedAt = System.currentTimeMillis()
+        state.lastSyncSucceeded = false
+        val app = state.app
         repeat(2) {
-            val session = installation?.takeIf { it.expiresAt > System.currentTimeMillis() }
-                ?: registerInstallation()?.also { installation = it }
-                ?: return@synchronized configuredBase
+            val session = state.installation?.takeIf { it.expiresAt > System.currentTimeMillis() }
+                ?: registerInstallation(app)?.also { state.installation = it }
+                ?: return@synchronized state.configuredBase
             val payload = JSONObject().apply {
-                put("appVersion", "3.4")
+                put("appVersion", app.appVersion)
                 put(
                     "firstOpenTime",
                     SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
@@ -119,64 +158,61 @@ internal class YacineApi(
                 put("timeZone", "Asia/Baghdad")
                 put("appInstanceIdToken", session.token)
                 put("languageCode", "ar-IQ")
-                put("appBuild", "12")
+                put("appBuild", app.appBuild)
                 put("appInstanceId", session.fid)
                 put("countryCode", "IQ")
                 put("analyticsUserProperties", JSONObject())
-                put("appId", APP_ID)
+                put("appId", app.appId)
                 put("platformVersion", "36")
                 put("sdkVersion", "22.0.0")
-                put("packageName", PACKAGE_NAME)
+                put("packageName", app.packageName)
             }
-            val builder = firebaseRequest(
-                "https://firebaseremoteconfig.googleapis.com/v1/projects/$PROJECT_NUMBER/namespaces/firebase:fetch"
-            )
+            val builder = firebaseRequest(remoteConfigUrl, app)
                 .header("X-Goog-Firebase-Installations-Auth", session.token)
                 .header("X-Firebase-RC-Fetch-Type", "BASE/1")
                 .post(payload.toString().toRequestBody(JSON_TYPE))
-            etag?.let { builder.header("If-None-Match", it) }
+            state.etag?.let { builder.header("If-None-Match", it) }
             try {
                 client.newCall(builder.build()).execute().use { response ->
                     if (response.code == 401 || response.code == 403) {
-                        installation = null
+                        state.installation = null
                         return@use
                     }
                     if (response.code == 304) {
-                        lastSyncSucceeded = true
-                        return@synchronized configuredBase
+                        state.lastSyncSucceeded = true
+                        return@synchronized state.configuredBase
                     }
-                    if (!response.isSuccessful) return@synchronized configuredBase
+                    if (!response.isSuccessful) return@synchronized state.configuredBase
                     val body = response.body?.string().orEmpty()
                     val json = runCatching { JSONObject(body) }.getOrNull()
-                        ?: return@synchronized configuredBase
-                    response.header("ETag")?.let { etag = it }
+                        ?: return@synchronized state.configuredBase
+                    response.header("ETag")?.let { state.etag = it }
                     if (json.text("state") == "UPDATE") {
                         val entries = json.optJSONObject("entries")
-                        entries?.text("defaults")?.let { normalizeBase(it) }?.let { configuredBase = it }
+                        entries?.text("defaults")?.let { normalizeBase(it, app.defaultScheme) }
+                            ?.let { state.configuredBase = it }
                     }
-                    lastSyncSucceeded = true
-                    return@synchronized configuredBase
+                    state.lastSyncSucceeded = true
+                    return@synchronized state.configuredBase
                 }
             } catch (_: IOException) {
-                return@synchronized configuredBase
+                return@synchronized state.configuredBase
             }
         }
-        configuredBase
+        state.configuredBase
     }
 
-    private fun registerInstallation(): Installation? {
+    private fun registerInstallation(app: RemoteConfigApp): Installation? {
         val bytes = ByteArray(17).also { SecureRandom().nextBytes(it) }
         bytes[0] = ((bytes[0].toInt() and 0x0f) or 0x70).toByte()
         val fid = Base64Compat.encode(bytes, urlSafeNoPad = true).take(22)
         val payload = JSONObject().apply {
             put("fid", fid)
-            put("appId", APP_ID)
+            put("appId", app.appId)
             put("authVersion", "FIS_v2")
             put("sdkVersion", "a:18.0.0")
         }
-        val request = firebaseRequest(
-            "https://firebaseinstallations.googleapis.com/v1/projects/$PROJECT_ID/installations"
-        )
+        val request = firebaseRequest(installationsUrl, app)
             .header("x-firebase-client", "H4sIAAAAAAAA_6tWykhNLCpJSk0sKVayio7VUSpLLSrOzM9TslIyUqoFAFyivEQfAAAA")
             .post(payload.toString().toRequestBody(JSON_TYPE))
             .build()
@@ -199,36 +235,57 @@ internal class YacineApi(
         }
     }
 
-    private fun firebaseRequest(url: String): Request.Builder = Request.Builder()
+    private fun firebaseRequest(url: String, app: RemoteConfigApp): Request.Builder = Request.Builder()
         .url(url)
         .header("Content-Type", "application/json")
-        .header("X-Android-Package", PACKAGE_NAME)
-        .header("X-Android-Cert", CERTIFICATE)
+        .header("X-Android-Package", app.packageName)
+        .header("X-Android-Cert", app.certificate)
         .header("X-Goog-Api-Key", API_KEY)
         .header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 16; RMX5061 Build/BP2A.250605.015)")
 
-    private fun normalizeBase(value: String): String? {
+    private fun normalizeBase(value: String, defaultScheme: String = "https"): String? {
         val raw = value.trim()
         if (raw.isBlank()) return null
-        val parsed = (if (raw.startsWith("https://") || raw.startsWith("http://")) raw else "https://$raw")
+        val parsed = (if (raw.startsWith("https://") || raw.startsWith("http://")) raw else "$defaultScheme://$raw")
             .toHttpUrlOrNull() ?: return null
         val path = parsed.encodedPath.trimEnd('/').ifBlank { "/api" }
         return parsed.newBuilder().encodedPath(path).query(null).fragment(null).build().toString().trimEnd('/')
     }
 
     companion object {
-        private const val DEFAULT_BASE = "https://def90.ycnapi.com/api"
-        private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
+        private const val DEFAULT_BASE = "https://deft.yacinelive.com/api"
+        private const val FALLBACK_BASE = "https://def90.ycnapi.com/api"
+        private const val PLAYBACK_DEFAULT_BASE = "http://newp.ycnapi.com/api"
+        private val PLAYBACK_PATH = Regex("^(?:channel|event)/[^/]+$")
         private const val BASE_KEY = "c!xZj+N9&G@Ev@vw"
         const val API_USER_AGENT = "okhttp/4.12.0"
         private const val CONFIG_TTL_MS = 30 * 60_000L
         private const val FAILURE_TTL_MS = 30_000L
         private const val PROJECT_ID = "ycntv-7a08e"
         private const val PROJECT_NUMBER = "692330584196"
-        private const val APP_ID = "1:692330584196:android:68ea9f0c920aa17904cad1"
         private const val API_KEY = "AIzaSyDRKL14PPiXzk7qNUNLgV2IsjasxNpWLeU"
-        private const val PACKAGE_NAME = "ver3.ycntivi.off"
-        private const val CERTIFICATE = "E404353443FB03A54702D53E2C7563D791D92559"
+        private const val INSTALLATIONS_URL =
+            "https://firebaseinstallations.googleapis.com/v1/projects/$PROJECT_ID/installations"
+        private const val REMOTE_CONFIG_URL =
+            "https://firebaseremoteconfig.googleapis.com/v1/projects/$PROJECT_NUMBER/namespaces/firebase:fetch"
+        private val CATALOG_APP = RemoteConfigApp(
+            appId = "1:692330584196:android:68ea9f0c920aa17904cad1",
+            packageName = "ver3.ycntivi.off",
+            certificate = "E404353443FB03A54702D53E2C7563D791D92559",
+            appVersion = "3.4",
+            appBuild = "12",
+            defaultBase = DEFAULT_BASE,
+            defaultScheme = "https"
+        )
+        private val PLAYBACK_APP = RemoteConfigApp(
+            appId = "1:692330584196:android:df021404468b881f04cad1",
+            packageName = "com.ytv.pronew",
+            certificate = "5088D66753061B1B1D7698E91EDADB4DE2C378D7",
+            appVersion = "1.0",
+            appBuild = "1",
+            defaultBase = PLAYBACK_DEFAULT_BASE,
+            defaultScheme = "http"
+        )
         private val JSON_TYPE = "application/json".toMediaType()
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder().build()
