@@ -22,7 +22,7 @@ class Yacine private constructor(
     private var channelsLoadedAt: Long = 0L
 
     override val id: String = "yacine"
-    override val version: Int = 6
+    override val version: Int = 7
     override val configured: Boolean = true
 
     override fun withEndpoint(httpsBase: String): MatchProvider {

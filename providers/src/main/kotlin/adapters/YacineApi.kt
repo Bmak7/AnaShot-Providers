@@ -76,18 +76,27 @@ internal class YacineApi(
             return fetchFirst(path, bases, isPlayback)
         }
         val firstBases = buildCandidates(isPlayback, forceRefresh = false)
-        fetchFirst(path, firstBases, isPlayback)?.let { return it }
+        val firstAttempt = fetchFirstResult(path, firstBases, isPlayback)
+        if (firstAttempt.json != null && !firstAttempt.emptyEvents) return firstAttempt.json
 
-        // YacineTV rotates playback/catalog domains every few minutes; if every cached host
-        // fails (NXDOMAIN/403/timeout), immediately force-refresh routing & Remote Config once.
+        // YacineTV rotates domains every few minutes and periodically poisons legacy catalog
+        // hosts with fake "not original version" warnings or empty /events. Immediately refresh
+        // routing & Remote Config (including the live PLAYBACK_APP host over HTTPS) to self-heal.
         routing.invalidate()
-        val freshBases = buildCandidates(isPlayback, forceRefresh = true)
+        val freshBases = buildCandidates(isPlayback, forceRefresh = true, includeLivePlaybackForCatalog = true)
             .filterNot { it in firstBases }
-        if (freshBases.isEmpty()) return null
-        return fetchFirst(path, freshBases, isPlayback)
+        if (freshBases.isNotEmpty()) {
+            val freshAttempt = fetchFirstResult(path, freshBases, isPlayback)
+            if (freshAttempt.json != null) return freshAttempt.json
+        }
+        return firstAttempt.json
     }
 
-    private fun buildCandidates(isPlayback: Boolean, forceRefresh: Boolean): List<String> = if (isPlayback) {
+    private fun buildCandidates(
+        isPlayback: Boolean,
+        forceRefresh: Boolean,
+        includeLivePlaybackForCatalog: Boolean = false
+    ): List<String> = if (isPlayback) {
         val discovered = syncConfig(playbackConfig, force = forceRefresh)
         routing.bases(
             listOf(
@@ -103,13 +112,34 @@ internal class YacineApi(
         )
     } else {
         val discovered = syncConfig(catalogConfig, force = forceRefresh)
-        routing.bases(
-            listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE),
-            playback = false
-        )
+        val livePlayback = if (includeLivePlaybackForCatalog) {
+            toHttpsBase(syncConfig(playbackConfig, force = forceRefresh))
+        } else {
+            toHttpsBase(activePlaybackBaseUrl).takeIf { activePlaybackBaseUrl != PLAYBACK_DEFAULT_BASE }
+        }
+        val candidates = buildList {
+            if (includeLivePlaybackForCatalog && livePlayback != null) add(livePlayback)
+            add(discovered)
+            add(activeBaseUrl)
+            if (!includeLivePlaybackForCatalog && livePlayback != null) add(livePlayback)
+            add(DEFAULT_BASE)
+            add(FALLBACK_BASE)
+        }
+        routing.bases(candidates, playback = false)
     }
 
-    private fun fetchFirst(path: String, bases: List<String>, isPlayback: Boolean): JSONObject? {
+    private fun toHttpsBase(base: String): String =
+        if (base.startsWith("http://")) "https://" + base.removePrefix("http://") else base
+
+    private data class FetchResult(val json: JSONObject?, val emptyEvents: Boolean = false)
+
+    private fun fetchFirst(path: String, bases: List<String>, isPlayback: Boolean): JSONObject? =
+        fetchFirstResult(path, bases, isPlayback).json
+
+    private fun fetchFirstResult(path: String, bases: List<String>, isPlayback: Boolean): FetchResult {
+        val trimmedPath = path.trim('/')
+        val isEventsPath = trimmedPath == "events"
+        var emptyEventsFallback: JSONObject? = null
         requests.acquire()
         try {
             for (base in bases) {
@@ -124,17 +154,32 @@ internal class YacineApi(
                         if (!response.isSuccessful) return@use
                         val body = response.body?.string().orEmpty()
                         val json = decodeResponse(body, response.header("t").orEmpty()) ?: return@use
-                        if (json.optJSONArray("data") == null && json.optJSONArray("links") == null) return@use
+                        val data = json.optJSONArray("data")
+                        if (data == null && json.optJSONArray("links") == null) return@use
+                        if (!isPlayback && isPoisonedCatalog(json)) return@use
+                        if (isEventsPath && data != null && data.length() == 0) {
+                            if (emptyEventsFallback == null) emptyEventsFallback = json
+                            return@use
+                        }
                         if (isPlayback) activePlaybackBaseUrl = base else activeBaseUrl = base
-                        return json
+                        return FetchResult(json, emptyEvents = false)
                     }
                 } catch (_: IOException) {
                     // Try next scheme/mirror candidate
                 }
             }
-            return null
+            return FetchResult(emptyEventsFallback, emptyEvents = emptyEventsFallback != null)
         } finally {
             requests.release()
+        }
+    }
+
+    internal fun isPoisonedCatalog(json: JSONObject): Boolean {
+        val rows = json.optJSONArray("data")?.rows().orEmpty()
+        if (rows.isEmpty()) return false
+        return rows.any { row ->
+            val text = "${row.text("name").orEmpty()} ${row.text("title").orEmpty()}".lowercase(Locale.ROOT)
+            POISON_MARKERS.any { it in text }
         }
     }
 
@@ -275,6 +320,14 @@ internal class YacineApi(
         private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
         private const val PLAYBACK_DEFAULT_BASE = "http://de626417.ycnapi.com/api"
         private val PLAYBACK_PATH = Regex("^(?:channel|event)/[^/]+$")
+        private val POISON_MARKERS = listOf(
+            "ليست الاصلية",
+            "ليست الأصلية",
+            "النسخة الاصلية",
+            "النسخة الأصلية",
+            "yacineapk.tv",
+            "not the original"
+        )
         private const val BASE_KEY = "c!xZj+N9&G@Ev@vw"
         const val API_USER_AGENT = "okhttp/4.12.0"
         private const val CATALOG_CONFIG_TTL_MS = 5 * 60_000L

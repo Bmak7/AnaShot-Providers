@@ -221,6 +221,82 @@ class ParsingTest {
     }
 
     @Test
+    fun yacineApiSelfHealsWhenCatalogHostIsPoisonedAndUsesHttpsPlaybackHost() {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val pkg = req.header("X-Android-Package")
+            val (code, body, ts) = when {
+                url.contains("installations") -> Triple(
+                    200,
+                    """{"fid":"testfid123456789012345","authToken":{"token":"tok-$pkg","expiresIn":"3600s"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") && pkg == "ver3.ycntivi.off" -> Triple(
+                    200,
+                    """{"state":"UPDATE","entries":{"defaults":"poison.example/api"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") && pkg == "com.ytv.pronew" -> Triple(
+                    200,
+                    """{"state":"UPDATE","entries":{"defaults":"live.example/api"}}""",
+                    null
+                )
+                url.contains("yacine-config.json") -> Triple(
+                    200,
+                    """{"schema_version":1,"revision":9,"catalog_host":"poison.example","playback_host":"stale.example","catalog_scheme":"https","playback_scheme":"http","refresh_seconds":30}""",
+                    null
+                )
+                url == "https://poison.example/api/categories" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":153,"name":"هذه النسخة ليست الاصلية"},{"id":156,"name":"www.yacineapk.tv"}]}"""),
+                    "1797883200"
+                )
+                url == "https://poison.example/api/events" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[]}"""),
+                    "1797883200"
+                )
+                url == "https://live.example/api/categories" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":4,"name":"beIN SPORTS (1080P)","child_count":0}]}"""),
+                    "1797883200"
+                )
+                url == "https://live.example/api/events" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":"99","team_1":{"name":"A"},"team_2":{"name":"B"}}]}"""),
+                    "1797883200"
+                )
+                else -> Triple(403, "forbidden", null)
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message(if (code == 200) "OK" else "Forbidden")
+                .apply { if (ts != null) header("t", ts) }
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val api = YacineApi(
+            baseClient = client,
+            routingConfigUrl = "https://routing.example/yacine-config.json",
+            installationsUrl = "https://fb.example/installations",
+            remoteConfigUrl = "https://fb.example/firebase:fetch"
+        )
+
+        val cats = api.get("/categories")
+        assertNotNull(cats)
+        assertEquals("beIN SPORTS (1080P)", cats!!.getJSONArray("data").getJSONObject(0).getString("name"))
+        assertEquals("https://live.example/api", api.activeBaseUrl)
+
+        val events = api.get("/events")
+        assertNotNull(events)
+        assertEquals(1, events!!.getJSONArray("data").length())
+    }
+
+    @Test
     fun yacineRoutingParsesRev9CatalogPlaybackHostsAndPreservesFirebaseCandidates() {
         val routing = YacineRouting(
             OkHttpClient.Builder().addInterceptor { chain ->
