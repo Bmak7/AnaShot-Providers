@@ -221,6 +221,52 @@ class ParsingTest {
     }
 
     @Test
+    fun yacineRoutingParsesRev9CatalogPlaybackHostsAndPreservesFirebaseCandidates() {
+        val routing = YacineRouting(
+            OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{
+                            "schema_version": 1,
+                            "revision": 9,
+                            "api_host": null,
+                            "api_scheme": "http",
+                            "catalog_host": "def112.ycnapi.com",
+                            "catalog_scheme": "https",
+                            "playback_host": "de918871.ycnapi.com",
+                            "playback_scheme": "http",
+                            "refresh_seconds": 30,
+                            "recovery": {
+                                "enabled": true,
+                                "catalog_backups": ["catbak.example"],
+                                "playback_backups": ["playbak.example"]
+                            }
+                        }""".toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }.build()
+        )
+
+        val catalogBases = routing.bases(listOf("https://stale.example/api"), playback = false)
+        assertEquals("https://def112.ycnapi.com/api", catalogBases.first())
+        assertTrue("https://catbak.example/api" in catalogBases)
+        assertTrue("https://stale.example/api" in catalogBases)
+
+        val playbackBases = routing.bases(
+            listOf("http://de873810.ycnapi.com/api", "http://active.example/api", "http://fallback.example/api"),
+            playback = true
+        )
+        assertEquals("http://de873810.ycnapi.com/api", playbackBases.first())
+        assertTrue("http://de918871.ycnapi.com/api" in playbackBases)
+        assertTrue("http://playbak.example/api" in playbackBases)
+        assertTrue(playbackBases.indexOf("http://de873810.ycnapi.com/api") < playbackBases.indexOf("http://de918871.ycnapi.com/api"))
+    }
+
+    @Test
     fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
         val now = 1797850000_000L
         val scheduledWithChannel = JSONObject(

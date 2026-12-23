@@ -253,9 +253,9 @@ internal class YacineApi(
     }
 
     companion object {
-        private const val DEFAULT_BASE = "https://deft.yacinelive.com/api"
-        private const val FALLBACK_BASE = "https://def90.ycnapi.com/api"
-        private const val PLAYBACK_DEFAULT_BASE = "http://newp.ycnapi.com/api"
+        private const val DEFAULT_BASE = "https://def112.ycnapi.com/api"
+        private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
+        private const val PLAYBACK_DEFAULT_BASE = "http://de873810.ycnapi.com/api"
         private val PLAYBACK_PATH = Regex("^(?:channel|event)/[^/]+$")
         private const val BASE_KEY = "c!xZj+N9&G@Ev@vw"
         const val API_USER_AGENT = "okhttp/4.12.0"
