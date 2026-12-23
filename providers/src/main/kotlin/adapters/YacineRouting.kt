@@ -30,6 +30,10 @@ internal class YacineRouting(
     private var lastAttempt: Long? = null
     private var config = Config()
 
+    fun invalidate() = synchronized(lock) {
+        lastAttempt = null
+    }
+
     fun bases(candidates: List<String>, path: String): List<String> =
         bases(candidates, playback = PLAYBACK_PATH.matches(path.trim('/')))
 

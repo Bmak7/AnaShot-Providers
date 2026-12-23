@@ -71,29 +71,45 @@ internal class YacineApi(
     fun get(path: String): JSONObject? {
         val isPlayback = PLAYBACK_PATH.matches(path.trim('/'))
         val override = overrideBase?.takeIf { it.isNotBlank() }
-        val bases = if (override != null) {
-            listOfNotNull(normalizeBase(override, if (isPlayback) "http" else "https"))
-        } else if (isPlayback) {
-            val discovered = syncConfig(playbackConfig)
-            routing.bases(
-                listOf(
-                    discovered,
-                    activePlaybackBaseUrl,
-                    PLAYBACK_DEFAULT_BASE,
-                    catalogConfig.configuredBase,
-                    activeBaseUrl,
-                    DEFAULT_BASE,
-                    FALLBACK_BASE
-                ),
-                playback = true
-            )
-        } else {
-            val discovered = syncConfig(catalogConfig)
-            routing.bases(
-                listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE),
-                playback = false
-            )
+        if (override != null) {
+            val bases = listOfNotNull(normalizeBase(override, if (isPlayback) "http" else "https"))
+            return fetchFirst(path, bases, isPlayback)
         }
+        val firstBases = buildCandidates(isPlayback, forceRefresh = false)
+        fetchFirst(path, firstBases, isPlayback)?.let { return it }
+
+        // YacineTV rotates playback/catalog domains every few minutes; if every cached host
+        // fails (NXDOMAIN/403/timeout), immediately force-refresh routing & Remote Config once.
+        routing.invalidate()
+        val freshBases = buildCandidates(isPlayback, forceRefresh = true)
+            .filterNot { it in firstBases }
+        if (freshBases.isEmpty()) return null
+        return fetchFirst(path, freshBases, isPlayback)
+    }
+
+    private fun buildCandidates(isPlayback: Boolean, forceRefresh: Boolean): List<String> = if (isPlayback) {
+        val discovered = syncConfig(playbackConfig, force = forceRefresh)
+        routing.bases(
+            listOf(
+                discovered,
+                activePlaybackBaseUrl,
+                PLAYBACK_DEFAULT_BASE,
+                catalogConfig.configuredBase,
+                activeBaseUrl,
+                DEFAULT_BASE,
+                FALLBACK_BASE
+            ),
+            playback = true
+        )
+    } else {
+        val discovered = syncConfig(catalogConfig, force = forceRefresh)
+        routing.bases(
+            listOf(discovered, activeBaseUrl, DEFAULT_BASE, FALLBACK_BASE),
+            playback = false
+        )
+    }
+
+    private fun fetchFirst(path: String, bases: List<String>, isPlayback: Boolean): JSONObject? {
         requests.acquire()
         try {
             for (base in bases) {
@@ -135,11 +151,13 @@ internal class YacineApi(
         return parse(String(decoded, Charsets.UTF_8))
     }
 
-    private fun syncConfig(state: RemoteConfigState): String = synchronized(state.lock) {
-        val ttl = if (state.lastSyncSucceeded) CONFIG_TTL_MS else FAILURE_TTL_MS
-        if (state.syncedAt > 0L && System.currentTimeMillis() - state.syncedAt < ttl) {
+    private fun syncConfig(state: RemoteConfigState, force: Boolean = false): String = synchronized(state.lock) {
+        val successTtl = if (state === playbackConfig) PLAYBACK_CONFIG_TTL_MS else CATALOG_CONFIG_TTL_MS
+        val ttl = if (state.lastSyncSucceeded) successTtl else FAILURE_TTL_MS
+        if (!force && state.syncedAt > 0L && System.currentTimeMillis() - state.syncedAt < ttl) {
             return@synchronized state.configuredBase
         }
+        if (force) state.etag = null
         state.syncedAt = System.currentTimeMillis()
         state.lastSyncSucceeded = false
         val app = state.app
@@ -255,12 +273,13 @@ internal class YacineApi(
     companion object {
         private const val DEFAULT_BASE = "https://def112.ycnapi.com/api"
         private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
-        private const val PLAYBACK_DEFAULT_BASE = "http://de873810.ycnapi.com/api"
+        private const val PLAYBACK_DEFAULT_BASE = "http://de626417.ycnapi.com/api"
         private val PLAYBACK_PATH = Regex("^(?:channel|event)/[^/]+$")
         private const val BASE_KEY = "c!xZj+N9&G@Ev@vw"
         const val API_USER_AGENT = "okhttp/4.12.0"
-        private const val CONFIG_TTL_MS = 30 * 60_000L
-        private const val FAILURE_TTL_MS = 30_000L
+        private const val CATALOG_CONFIG_TTL_MS = 5 * 60_000L
+        private const val PLAYBACK_CONFIG_TTL_MS = 3 * 60_000L
+        private const val FAILURE_TTL_MS = 15_000L
         private const val PROJECT_ID = "ycntv-7a08e"
         private const val PROJECT_NUMBER = "692330584196"
         private const val API_KEY = "AIzaSyDRKL14PPiXzk7qNUNLgV2IsjasxNpWLeU"

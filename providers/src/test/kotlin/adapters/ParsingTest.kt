@@ -267,6 +267,68 @@ class ParsingTest {
     }
 
     @Test
+    fun yacineApiForceRefreshesWhenCachedPlaybackHostRotates() {
+        var rotated = false
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body, timestamp) = when {
+                url.contains("installations") -> Triple(
+                    200,
+                    """{"fid":"testfid123456789012345","authToken":{"token":"tok","expiresIn":"3600s"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") -> Triple(
+                    200,
+                    if (!rotated) """{"state":"UPDATE","entries":{"defaults":"oldplay.example/api"}}"""
+                    else """{"state":"UPDATE","entries":{"defaults":"newplay.example/api"}}""",
+                    null
+                )
+                url.contains("yacine-config.json") -> Triple(
+                    200,
+                    """{"schema_version":1,"revision":9,"api_host":null,"api_scheme":"http","catalog_scheme":"https","playback_scheme":"http","refresh_seconds":30}""",
+                    null
+                )
+                url == "http://oldplay.example/api/channel/1424" && !rotated -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"name":"HD","url":"http://cdn.example/old.m3u8"}]}"""),
+                    "1797883200"
+                )
+                url == "http://newplay.example/api/channel/1424" && rotated -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"name":"HD","url":"http://cdn.example/new.m3u8"}]}"""),
+                    "1797883200"
+                )
+                else -> Triple(404, "gone", null)
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message(if (code == 200) "OK" else "Not Found")
+                .apply { if (timestamp != null) header("t", timestamp) }
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val api = YacineApi(
+            baseClient = client,
+            routingConfigUrl = "https://routing.example/yacine-config.json",
+            installationsUrl = "https://fb.example/installations",
+            remoteConfigUrl = "https://fb.example/firebase:fetch"
+        )
+
+        assertNotNull(api.get("/channel/1424"))
+        assertEquals("http://oldplay.example/api", api.activePlaybackBaseUrl)
+
+        // Simulate rapid mid-session domain rotation well within the normal TTL window.
+        rotated = true
+        val afterRotation = api.get("/channel/1424")
+        assertNotNull(afterRotation)
+        assertEquals("http://newplay.example/api", api.activePlaybackBaseUrl)
+    }
+
+    @Test
     fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
         val now = 1797850000_000L
         val scheduledWithChannel = JSONObject(
