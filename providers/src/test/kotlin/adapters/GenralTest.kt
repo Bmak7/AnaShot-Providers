@@ -32,7 +32,7 @@ class GenralTest {
         val provider = Genral()
         provider.selfTest()
         assertEquals("genraltv", provider.id)
-        assertEquals(1, provider.version)
+        assertEquals(2, provider.version)
         assertTrue(provider.configured)
         provider.withEndpoint("https://catalog.example/genral/api/v3").selfTest()
         for (base in listOf("http://catalog.example/api", "https://user:password@catalog.example/api")) {
@@ -240,6 +240,18 @@ class GenralTest {
         assertTrue(signed.startsWith("https://cdn.example/b7/index.m3u8?token="))
         assertTrue(signed.contains("-nonce-20500-9700"))
         assertTrue(signed.endsWith("remote=192.0.2.1"))
+    }
+
+    @Test fun repairArabicMojibakeRecoversCp1252ControlByteAndLowercasedKeys() {
+        assertEquals("اون_تايم", Genral.repairArabicMojibake("Ø§ÙˆÙ†_ØªØ§ÙŠÙ…"))
+        assertEquals("الرابعة_الرياضية", Genral.repairArabicMojibake("Ø§Ù„Ø±Ø§Ø¨Ø¹Ø©_Ø§Ù„Ø±ÙŠØ§Ø¶ÙŠØ©"))
+        assertEquals("قنوات_اطفال", Genral.repairArabicMojibake("Ù‚Ù†ÙˆØ§Øª_Ø§Ø·Ù\u0081Ø§Ù„"))
+        assertEquals("كاس_الامم_الافريقية_(african_nations_cup)",
+            Genral.repairArabicMojibake("ÙƒØ§Ø³_Ø§Ù„Ø§Ù…Ù…_Ø§Ù„Ø§Ù\u0081Ø±ÙŠÙ‚ÙŠØ©_(african_nations_cup)"))
+        assertEquals("قنوات_الكاس", Genral.repairArabicMojibake("ù‚ù†ùˆø§øª_ø§ù„ùƒø§ø³"))
+        assertEquals("قنوات_كويتية", Genral.repairArabicMojibake("ù‚ù†ùˆø§øª_ùƒùˆùšøªùšø©"))
+        assertEquals("Sports", Genral.repairArabicMojibake("Sports"))
+        assertEquals("الرياضية", Genral.repairArabicMojibake("الرياضية"))
     }
 
     private fun match() = JSONObject("""{"id":"m99","ft_name":"ريال مدريد","st_name":"برشلونة","ft_logo":"https://images.example/rm.png","st_logo":"https://images.example/fcb.png","champion":"الدوري الإسباني","channel":"beIN 1 FHD","commentator":"عصام الشوالي","start_time":1794001800,"servers":[{"name":"FHD","url":"https://cdn.example/live.m3u8"}]}""")

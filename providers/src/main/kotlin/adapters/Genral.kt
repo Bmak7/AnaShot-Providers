@@ -10,6 +10,8 @@ import adapters.GenralApi.Companion.servers
 import adapters.GenralApi.Companion.value
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
@@ -25,7 +27,7 @@ class Genral private constructor(private val overrideBase: String, private val a
     private var storage: File? = null
     private val resolver = GenralResolver(api)
     override val id = "genraltv"
-    override val version = 1
+    override val version = 2
     override val configured = true
 
     override fun initStorage(directory: File) {
@@ -46,13 +48,23 @@ class Genral private constructor(private val overrideBase: String, private val a
     }
 
     override fun listChannels(): List<Channel> {
-        val groups = runCatching { catalog(CATEGORIES) }.getOrDefault(emptyList())
-            .associateBy { it.value("key") }
+        val groups = linkedMapOf<String, JSONObject>()
+        for (cat in runCatching { catalog(CATEGORIES) }.getOrDefault(emptyList())) {
+            val rawKey = cat.value("key")
+            if (rawKey.isNotBlank()) {
+                groups[rawKey] = cat
+                groups[repairArabicMojibake(rawKey)] = cat
+            }
+        }
         return catalog(CHANNELS).filter { eligible(it) }.mapNotNull { row ->
             val ref = identity(row, false).takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val name = row.text("title") ?: row.text("name") ?: return@mapNotNull null
-            val group = groups[row.value("key")]
-            Channel("channel:$ref", name, group?.text("title") ?: row.text("key"),
+            val rawKey = row.value("key")
+            val repairedKey = repairArabicMojibake(rawKey)
+            val group = groups[repairedKey] ?: groups[rawKey]
+            val groupTitle = group?.text("title")?.let(::repairArabicMojibake)
+                ?: repairedKey.replace('_', ' ').replace(Regex("\\s+"), " ").trim().takeIf { it.isNotBlank() }
+            Channel("channel:$ref", name, groupTitle,
                 api.image(row.text("logo") ?: group?.text("logo")))
         }.distinctBy { it.ref }.take(2000)
     }
@@ -132,6 +144,57 @@ class Genral private constructor(private val overrideBase: String, private val a
         internal const val CATEGORIES = "/get/?from=categories"
         internal const val MATCHES = "/matches/"
         private val REF = Regex("[A-Za-z0-9_-]{1,128}")
+        private val CP1252_TO_BYTE = mapOf(
+            0x20AC to 0x80, 0x201A to 0x82, 0x0192 to 0x83, 0x201E to 0x84, 0x2026 to 0x85,
+            0x2020 to 0x86, 0x2021 to 0x87, 0x02C6 to 0x88, 0x2030 to 0x89, 0x0160 to 0x8A,
+            0x2039 to 0x8B, 0x0152 to 0x8C, 0x017D to 0x8E, 0x2018 to 0x91, 0x2019 to 0x92,
+            0x201C to 0x93, 0x201D to 0x94, 0x2022 to 0x95, 0x2013 to 0x96, 0x2014 to 0x97,
+            0x02DC to 0x98, 0x2122 to 0x99, 0x0161 to 0x9A, 0x203A to 0x9B, 0x0153 to 0x9C,
+            0x017E to 0x9E, 0x0178 to 0x9F
+        )
+
+        private fun decodeStrictArabicUtf8(bytes: ByteArray): String? {
+            val decoded = runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            }.getOrNull() ?: return null
+            return decoded.takeIf { s -> s.any { it in '\u0600'..'\u06FF' } }
+        }
+
+        internal fun repairArabicMojibake(raw: String): String {
+            if (raw.isBlank() || raw.none { it == 'Ø' || it == 'Ù' || it == 'ø' || it == 'ù' }) return raw
+            val bytes = ByteArray(raw.length)
+            for (i in raw.indices) {
+                val cp = raw[i].code
+                val b = CP1252_TO_BYTE[cp] ?: if (cp <= 0xFF) cp else return raw
+                bytes[i] = b.toByte()
+            }
+            decodeStrictArabicUtf8(bytes)?.let { return it }
+            val fixed = bytes.copyOf()
+            var i = 0
+            while (i < fixed.size - 1) {
+                val b = fixed[i].toInt() and 0xFF
+                if (b == 0xF8 || b == 0xF9) {
+                    fixed[i] = (if (b == 0xF8) 0xD8 else 0xD9).toByte()
+                    val next = fixed[i + 1].toInt() and 0xFF
+                    fixed[i + 1] = when (next) {
+                        0x9A -> 0x8A.toByte()
+                        0x9C -> 0x8C.toByte()
+                        0x9E -> 0x8E.toByte()
+                        0xFF -> 0x9F.toByte()
+                        else -> fixed[i + 1]
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            return decodeStrictArabicUtf8(fixed) ?: raw
+        }
+
         private fun eligible(row: JSONObject) = !row.flag("is_hide") && !row.flag("locked") && !row.flag("premium_only")
 
         internal fun identity(row: JSONObject, match: Boolean): String {
