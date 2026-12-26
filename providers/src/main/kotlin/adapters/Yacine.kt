@@ -2,6 +2,7 @@ package adapters
 
 import app.anashot.api.*
 import org.json.JSONObject
+import java.io.File
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
@@ -10,11 +11,13 @@ import java.util.concurrent.Executors
 class Yacine private constructor(
     private val overrideBase: String,
     private val api: YacineApi
-) : ChannelProvider, ConfigurableFeed {
+) : ChannelProvider, ConfigurableFeed, StatefulProvider {
 
     constructor() : this(yacineBase)
     constructor(base: String = yacineBase) : this(base.trimEnd('/'), YacineApi(overrideBase = base.trimEnd('/').ifBlank { null }))
     internal constructor(api: YacineApi) : this("", api)
+
+    private var storageDir: File? = null
 
     @Volatile
     private var cachedChannels: List<Channel> = emptyList()
@@ -26,12 +29,19 @@ class Yacine private constructor(
     private var catalogVerifiedAt: Long = 0L
 
     override val id: String = "yacine"
-    override val version: Int = 8
+    override val version: Int = 9
     override val configured: Boolean = true
+
+    override fun initStorage(directory: File) {
+        storageDir = directory
+        api.attachStorage(directory)
+    }
 
     override fun withEndpoint(httpsBase: String): MatchProvider {
         val cleaned = httpsBase.trim().trimEnd('/')
-        return Yacine(cleaned, YacineApi(overrideBase = cleaned.ifBlank { null }))
+        return Yacine(cleaned, YacineApi(overrideBase = cleaned.ifBlank { null })).also {
+            storageDir?.let(it::initStorage)
+        }
     }
 
     override fun selfTest() {

@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -60,6 +61,86 @@ internal class YacineApi(
     private val playbackConfig = RemoteConfigState(PLAYBACK_APP)
     private val demotedCatalogHosts = ConcurrentHashMap<String, Long>()
     private val requests = Semaphore(6)
+    private val storageLock = Any()
+
+    @Volatile
+    private var storageFile: File? = null
+
+    fun attachStorage(directory: File) {
+        synchronized(storageLock) {
+            runCatching { directory.mkdirs() }
+            val file = File(directory, "yacine_state.json")
+            storageFile = file
+            loadPersistedStateLocked(file)
+        }
+    }
+
+    private fun loadPersistedStateLocked(file: File) {
+        if (!file.isFile) return
+        val now = System.currentTimeMillis()
+        runCatching {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            root.optJSONObject("demotedCatalogHosts")?.let { obj ->
+                for (host in obj.keys()) {
+                    val until = obj.optLong(host, 0L)
+                    if (until > now) demotedCatalogHosts[host.lowercase(Locale.ROOT)] = until
+                }
+            }
+            root.text("activeBaseUrl")?.let { normalizeBase(it, "https") }?.let { base ->
+                if (!isDemotedCatalogBase(base, now)) activeBaseUrl = base
+            }
+            root.text("activePlaybackBaseUrl")?.let { normalizeBase(it, "http") }?.let { base ->
+                activePlaybackBaseUrl = base
+            }
+            fun loadInstall(key: String, state: RemoteConfigState) {
+                val obj = root.optJSONObject(key) ?: return
+                val fid = obj.text("fid") ?: return
+                val token = obj.text("token") ?: return
+                val expiresAt = obj.optLong("expiresAt", 0L)
+                if (expiresAt > now) {
+                    state.installation = Installation(fid, token, expiresAt)
+                }
+            }
+            loadInstall("catalogInstall", catalogConfig)
+            loadInstall("playbackInstall", playbackConfig)
+        }
+    }
+
+    private fun persistState() {
+        val file = storageFile ?: return
+        synchronized(storageLock) {
+            val now = System.currentTimeMillis()
+            runCatching {
+                val root = JSONObject()
+                root.put("activeBaseUrl", activeBaseUrl)
+                root.put("activePlaybackBaseUrl", activePlaybackBaseUrl)
+                val demoted = JSONObject()
+                for ((host, until) in demotedCatalogHosts) {
+                    if (until > now) demoted.put(host, until)
+                }
+                root.put("demotedCatalogHosts", demoted)
+                fun putInstall(key: String, inst: Installation?) {
+                    if (inst != null && inst.expiresAt > now) {
+                        root.put(
+                            key,
+                            JSONObject()
+                                .put("fid", inst.fid)
+                                .put("token", inst.token)
+                                .put("expiresAt", inst.expiresAt)
+                        )
+                    }
+                }
+                putInstall("catalogInstall", catalogConfig.installation)
+                putInstall("playbackInstall", playbackConfig.installation)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(root.toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(root.toString(), Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
 
     private data class Installation(val fid: String, val token: String, val expiresAt: Long)
 
@@ -89,6 +170,7 @@ internal class YacineApi(
         if (activeBaseUrl.toHttpUrlOrNull()?.host?.equals(host, ignoreCase = true) == true) {
             activeBaseUrl = CATALOG_MIRROR_BASE
         }
+        persistState()
     }
 
     fun invalidateRouting() {
@@ -218,9 +300,15 @@ internal class YacineApi(
                         }
                         if (isPlayback) {
                             lastPlaybackSaw404 = false
-                            activePlaybackBaseUrl = base
+                            if (activePlaybackBaseUrl != base) {
+                                activePlaybackBaseUrl = base
+                                persistState()
+                            }
                         } else {
-                            activeBaseUrl = base
+                            if (activeBaseUrl != base) {
+                                activeBaseUrl = base
+                                persistState()
+                            }
                         }
                         return FetchResult(json, emptyEvents = false)
                     }
@@ -269,7 +357,10 @@ internal class YacineApi(
         val app = state.app
         repeat(2) {
             val session = state.installation?.takeIf { it.expiresAt > System.currentTimeMillis() }
-                ?: registerInstallation(app)?.also { state.installation = it }
+                ?: registerInstallation(app)?.also {
+                    state.installation = it
+                    persistState()
+                }
                 ?: return@synchronized state.configuredBase
             val payload = JSONObject().apply {
                 put("appVersion", app.appVersion)

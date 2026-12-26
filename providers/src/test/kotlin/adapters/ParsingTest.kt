@@ -552,6 +552,90 @@ class ParsingTest {
     }
 
     @Test
+    fun yacinePersistsAndRestoresStateAcrossInstances() {
+        var installCalls = 0
+        val tempDir = java.io.File.createTempFile("yacine-state-test", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                val (code, body, ts) = when {
+                    url.contains("installations") -> {
+                        installCalls++
+                        Triple(
+                            200,
+                            """{"fid":"persistedfid1234567890","authToken":{"token":"persisted-tok","expiresIn":"3600s"}}""",
+                            null
+                        )
+                    }
+                    url.contains("firebase:fetch") -> Triple(
+                        200,
+                        """{"state":"UPDATE","entries":{"defaults":"saved-play.example/api"}}""",
+                        null
+                    )
+                    url.contains("yacine-config.json") -> Triple(
+                        200,
+                        """{"schema_version":1,"revision":14,"catalog_host":"saved-cat.example","catalog_scheme":"https","playback_host":"saved-play.example","playback_scheme":"http","refresh_seconds":60}""",
+                        null
+                    )
+                    url == "https://saved-cat.example/api/events" -> Triple(
+                        200,
+                        xorEncrypt("""{"data":[{"id":"1","team_1":{"name":"A"},"team_2":{"name":"B"}}]}"""),
+                        "1797883200"
+                    )
+                    url == "http://saved-play.example/api/channel/99" -> Triple(
+                        200,
+                        xorEncrypt("""{"data":[{"name":"HD","url":"http://cdn.example/live.m3u8"}]}"""),
+                        "1797883200"
+                    )
+                    else -> Triple(404, "not found", null)
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Not Found")
+                    .apply { if (ts != null) header("t", ts) }
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }.build()
+
+            val firstApi = YacineApi(
+                baseClient = client,
+                routingConfigUrl = "https://routing.example/yacine-config.json",
+                installationsUrl = "https://fb.example/installations",
+                remoteConfigUrl = "https://fb.example/firebase:fetch"
+            )
+            val firstProvider = Yacine(firstApi)
+            firstProvider.initStorage(tempDir)
+            assertNotNull(firstApi.get("/events"))
+            assertNotNull(firstApi.get("/channel/99"))
+            firstApi.demoteCatalogBase("https://bad-worker.example/api")
+            val installsAfterFirst = installCalls
+            assertTrue(installsAfterFirst >= 1)
+
+            // Cold-start second instance pointing to the same storage directory
+            val secondApi = YacineApi(
+                baseClient = client,
+                routingConfigUrl = "https://routing.example/yacine-config.json",
+                installationsUrl = "https://fb.example/installations",
+                remoteConfigUrl = "https://fb.example/firebase:fetch"
+            )
+            Yacine(secondApi).initStorage(tempDir)
+            assertEquals("https://saved-cat.example/api", secondApi.activeBaseUrl)
+            assertEquals("http://saved-play.example/api", secondApi.activePlaybackBaseUrl)
+            // Firebase installation should be reused without re-registering
+            assertNotNull(secondApi.get("/channel/99"))
+            assertEquals(installsAfterFirst, installCalls)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
         val now = 1797850000_000L
         val scheduledWithChannel = JSONObject(
