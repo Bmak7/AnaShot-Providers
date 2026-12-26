@@ -16,17 +16,45 @@ val config = tasks.register("adapterConfig") {
     val bases = listOf("yacine", "oscar", "genral").associateWith {
         providers.gradleProperty(it + "Base").orElse("")
     }
+    val yacineRouterUrl = providers.gradleProperty("yacineRouterUrl")
+        .orElse(providers.environmentVariable("YACINE_ROUTER_URL"))
+        .orElse("")
+    val yacineRouterSecret = providers.gradleProperty("yacineRouterSecret")
+        .orElse(providers.environmentVariable("YACINE_ROUTER_SECRET"))
+        .orElse("")
     inputs.properties(bases)
+    inputs.property("yacineRouterUrl", yacineRouterUrl)
+    inputs.property("yacineRouterSecret", yacineRouterSecret)
     outputs.dir(generated)
     doLast {
+        fun xorMaskHex(plain: String, salt: String): String {
+            if (plain.isBlank()) return ""
+            val bytes = plain.toByteArray(Charsets.UTF_8)
+            val key = salt.toByteArray(Charsets.UTF_8)
+            val sb = StringBuilder(bytes.size * 2)
+            for (i in bytes.indices) {
+                val b = (bytes[i].toInt() xor key[i % key.size].toInt()) and 0xFF
+                sb.append(String.format("%02x", b))
+            }
+            return sb.toString()
+        }
+        val routerUrl = yacineRouterUrl.get().trim()
+        require(routerUrl.isEmpty() || routerUrl.matches(Regex("https://[a-zA-Z0-9./:_-]+"))) {
+            "Invalid yacineRouterUrl"
+        }
+        val routerSecret = yacineRouterSecret.get().trim()
         val output = generated.get().file("Endpoints.kt").asFile
         output.parentFile.mkdirs()
-        output.writeText("package adapters\n" + bases.entries.joinToString("\n") { (name, base) ->
+        val lines = mutableListOf("package adapters")
+        bases.entries.forEach { (name, base) ->
             val value = base.get().trimEnd('/')
             require(value.isEmpty() || value == "http://127.0.0.1:18731/$name" ||
                 value.matches(Regex("https://[a-zA-Z0-9./:_-]+")))
-            "internal const val ${name}Base = \"$value\""
-        })
+            lines += "internal const val ${name}Base = \"$value\""
+        }
+        lines += "internal const val yacineRouterUrlMask = \"${xorMaskHex(routerUrl, "anashot-rt-url-v1")}\""
+        lines += "internal const val yacineRouterSecretMask = \"${xorMaskHex(routerSecret, "anashot-rt-sec-v1")}\""
+        output.writeText(lines.joinToString("\n"))
     }
 }
 kotlin.sourceSets["main"].kotlin.srcDir(generated)

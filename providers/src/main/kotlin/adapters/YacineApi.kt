@@ -13,19 +13,23 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
  * Yacine TV API client with dual Firebase Remote Config discovery (catalog + playback apps),
- * YacineRouting scheme selection, and Base64 + repeating-XOR (`BASE_KEY + t`) payload decryption.
+ * private/public YacineRouting scheme selection, stale-catalog quarantine, and
+ * Base64 + repeating-XOR (`BASE_KEY + t`) payload decryption.
  */
 internal class YacineApi(
     baseClient: OkHttpClient = defaultClient(),
     private val overrideBase: String? = null,
     routingConfigUrl: String = YacineRouting.CONFIG_URL,
     private val installationsUrl: String = INSTALLATIONS_URL,
-    private val remoteConfigUrl: String = REMOTE_CONFIG_URL
+    private val remoteConfigUrl: String = REMOTE_CONFIG_URL,
+    privateRouterUrl: String? = null,
+    privateRouterSecret: String? = null
 ) {
     private val client = baseClient.newBuilder()
         .cookieJar(CookieJar.NO_COOKIES)
@@ -42,9 +46,19 @@ internal class YacineApi(
     var activePlaybackBaseUrl: String = PLAYBACK_DEFAULT_BASE
         private set
 
-    private val routing = YacineRouting(client, routingConfigUrl)
+    @Volatile
+    var lastPlaybackSaw404: Boolean = false
+        private set
+
+    private val routing = YacineRouting(
+        client = client,
+        configUrl = routingConfigUrl,
+        privateRouterUrl = privateRouterUrl,
+        privateRouterSecret = privateRouterSecret
+    )
     private val catalogConfig = RemoteConfigState(CATALOG_APP)
     private val playbackConfig = RemoteConfigState(PLAYBACK_APP)
+    private val demotedCatalogHosts = ConcurrentHashMap<String, Long>()
     private val requests = Semaphore(6)
 
     private data class Installation(val fid: String, val token: String, val expiresAt: Long)
@@ -62,10 +76,29 @@ internal class YacineApi(
     private class RemoteConfigState(val app: RemoteConfigApp) {
         val lock = Any()
         @Volatile var configuredBase: String = app.defaultBase
+        @Volatile var extraBases: List<String> = emptyList()
         var syncedAt = 0L
         var lastSyncSucceeded = false
         var etag: String? = null
         var installation: Installation? = null
+    }
+
+    fun demoteCatalogBase(base: String) {
+        val host = base.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return
+        demotedCatalogHosts[host] = System.currentTimeMillis() + CATALOG_DEMOTE_TTL_MS
+        if (activeBaseUrl.toHttpUrlOrNull()?.host?.equals(host, ignoreCase = true) == true) {
+            activeBaseUrl = CATALOG_MIRROR_BASE
+        }
+    }
+
+    fun invalidateRouting() {
+        routing.invalidate()
+    }
+
+    fun probeChannelPlayable(channelId: String): Boolean {
+        val root = get("/channel/$channelId") ?: return false
+        val arr = root.optJSONArray("data") ?: root.optJSONArray("links") ?: return false
+        return arr.length() > 0
     }
 
     fun get(path: String): JSONObject? {
@@ -92,6 +125,16 @@ internal class YacineApi(
         return firstAttempt.json
     }
 
+    private fun isDemotedCatalogBase(base: String, now: Long = System.currentTimeMillis()): Boolean {
+        val host = base.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return false
+        val until = demotedCatalogHosts[host] ?: return false
+        if (until <= now) {
+            demotedCatalogHosts.remove(host)
+            return false
+        }
+        return true
+    }
+
     private fun buildCandidates(
         isPlayback: Boolean,
         forceRefresh: Boolean,
@@ -99,15 +142,17 @@ internal class YacineApi(
     ): List<String> = if (isPlayback) {
         val discovered = syncConfig(playbackConfig, force = forceRefresh)
         routing.bases(
-            listOf(
-                discovered,
-                activePlaybackBaseUrl,
-                PLAYBACK_DEFAULT_BASE,
-                catalogConfig.configuredBase,
-                activeBaseUrl,
-                DEFAULT_BASE,
-                FALLBACK_BASE
-            ),
+            buildList {
+                add(discovered)
+                add(activePlaybackBaseUrl)
+                addAll(playbackConfig.extraBases)
+                add(PLAYBACK_DEFAULT_BASE)
+                add(catalogConfig.configuredBase)
+                add(activeBaseUrl)
+                add(CATALOG_MIRROR_BASE)
+                add(DEFAULT_BASE)
+                add(FALLBACK_BASE)
+            },
             playback = true
         )
     } else {
@@ -122,10 +167,15 @@ internal class YacineApi(
             add(discovered)
             add(activeBaseUrl)
             if (!includeLivePlaybackForCatalog && livePlayback != null) add(livePlayback)
+            add(CATALOG_MIRROR_BASE)
             add(DEFAULT_BASE)
             add(FALLBACK_BASE)
         }
-        routing.bases(candidates, playback = false)
+        val ordered = routing.bases(candidates, playback = false)
+        val now = System.currentTimeMillis()
+        val healthy = ordered.filterNot { isDemotedCatalogBase(it, now) }
+        val demoted = ordered.filter { isDemotedCatalogBase(it, now) }
+        healthy + demoted
     }
 
     private fun toHttpsBase(base: String): String =
@@ -140,6 +190,7 @@ internal class YacineApi(
         val trimmedPath = path.trim('/')
         val isEventsPath = trimmedPath == "events"
         var emptyEventsFallback: JSONObject? = null
+        var saw404 = false
         requests.acquire()
         try {
             for (base in bases) {
@@ -151,23 +202,33 @@ internal class YacineApi(
                         .header("Accept", "application/json")
                         .build()
                     client.newCall(request).execute().use { response ->
+                        if (response.code == 404 && isPlayback) saw404 = true
                         if (!response.isSuccessful) return@use
                         val body = response.body?.string().orEmpty()
                         val json = decodeResponse(body, response.header("t").orEmpty()) ?: return@use
                         val data = json.optJSONArray("data")
                         if (data == null && json.optJSONArray("links") == null) return@use
-                        if (!isPlayback && isPoisonedCatalog(json)) return@use
+                        if (!isPlayback && isPoisonedCatalog(json)) {
+                            demoteCatalogBase(base)
+                            return@use
+                        }
                         if (isEventsPath && data != null && data.length() == 0) {
                             if (emptyEventsFallback == null) emptyEventsFallback = json
                             return@use
                         }
-                        if (isPlayback) activePlaybackBaseUrl = base else activeBaseUrl = base
+                        if (isPlayback) {
+                            lastPlaybackSaw404 = false
+                            activePlaybackBaseUrl = base
+                        } else {
+                            activeBaseUrl = base
+                        }
                         return FetchResult(json, emptyEvents = false)
                     }
                 } catch (_: IOException) {
                     // Try next scheme/mirror candidate
                 }
             }
+            if (isPlayback) lastPlaybackSaw404 = saw404
             return FetchResult(emptyEventsFallback, emptyEvents = emptyEventsFallback != null)
         } finally {
             requests.release()
@@ -254,6 +315,14 @@ internal class YacineApi(
                         val entries = json.optJSONObject("entries")
                         entries?.text("defaults")?.let { normalizeBase(it, app.defaultScheme) }
                             ?.let { state.configuredBase = it }
+                        if (entries != null) {
+                            val extras = mutableListOf<String>()
+                            for (key in entries.keys()) {
+                                if (key == "defaults") continue
+                                entries.text(key)?.let { normalizeBase(it, app.defaultScheme) }?.let { extras += it }
+                            }
+                            state.extraBases = extras.distinct()
+                        }
                     }
                     state.lastSyncSucceeded = true
                     return@synchronized state.configuredBase
@@ -316,6 +385,7 @@ internal class YacineApi(
     }
 
     companion object {
+        private const val CATALOG_MIRROR_BASE = "https://xxx99.ycnapi.com/api"
         private const val DEFAULT_BASE = "https://def112.ycnapi.com/api"
         private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
         private const val PLAYBACK_DEFAULT_BASE = "http://de626417.ycnapi.com/api"
@@ -333,6 +403,7 @@ internal class YacineApi(
         private const val CATALOG_CONFIG_TTL_MS = 5 * 60_000L
         private const val PLAYBACK_CONFIG_TTL_MS = 3 * 60_000L
         private const val FAILURE_TTL_MS = 15_000L
+        private const val CATALOG_DEMOTE_TTL_MS = 15 * 60_000L
         private const val PROJECT_ID = "ycntv-7a08e"
         private const val PROJECT_NUMBER = "692330584196"
         private const val API_KEY = "AIzaSyDRKL14PPiXzk7qNUNLgV2IsjasxNpWLeU"

@@ -1,9 +1,9 @@
 package adapters
 
 import app.anashot.api.*
-import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
@@ -20,9 +20,13 @@ class Yacine private constructor(
     private var cachedChannels: List<Channel> = emptyList()
     @Volatile
     private var channelsLoadedAt: Long = 0L
+    @Volatile
+    private var verifiedCatalogBase: String? = null
+    @Volatile
+    private var catalogVerifiedAt: Long = 0L
 
     override val id: String = "yacine"
-    override val version: Int = 7
+    override val version: Int = 8
     override val configured: Boolean = true
 
     override fun withEndpoint(httpsBase: String): MatchProvider {
@@ -58,11 +62,49 @@ class Yacine private constructor(
             )
         }
 
-    override fun listChannels(): List<Channel> {
+    override fun listChannels(): List<Channel> = loadChannels(verifyHandshake = true)
+
+    private fun loadChannels(verifyHandshake: Boolean): List<Channel> {
         val now = System.currentTimeMillis()
-        if (cachedChannels.isNotEmpty() && now - channelsLoadedAt < CHANNEL_CACHE_TTL_MS) {
+        if (verifyHandshake && cachedChannels.isNotEmpty() && now - channelsLoadedAt < CHANNEL_CACHE_TTL_MS) {
             return cachedChannels
         }
+        var result = fetchChannelsFromCurrentCatalog()
+        if (verifyHandshake && overrideBase.isBlank() && result.isNotEmpty()) {
+            val base = api.activeBaseUrl
+            val recentlyVerified = base == verifiedCatalogBase && now - catalogVerifiedAt < CATALOG_VERIFY_TTL_MS
+            if (!recentlyVerified) {
+                val sampleId = result.firstNotNullOfOrNull { it.ref.removePrefix("channel:").takeIf { id -> id.isNotBlank() } }
+                if (sampleId != null) {
+                    if (api.probeChannelPlayable(sampleId)) {
+                        verifiedCatalogBase = base
+                        catalogVerifiedAt = System.currentTimeMillis()
+                    } else if (api.lastPlaybackSaw404) {
+                        // The live playback server is reachable but rejected this catalog host's channel ID
+                        // with 404 -> stale/mismatched catalog host (e.g. cached worker). Quarantine & self-heal.
+                        api.demoteCatalogBase(base)
+                        api.invalidateRouting()
+                        val healed = runCatching { fetchChannelsFromCurrentCatalog() }.getOrDefault(emptyList())
+                        if (healed.isNotEmpty()) {
+                            result = healed
+                            val healedSample = healed.first().ref.removePrefix("channel:")
+                            if (api.probeChannelPlayable(healedSample)) {
+                                verifiedCatalogBase = api.activeBaseUrl
+                                catalogVerifiedAt = System.currentTimeMillis()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (result.isNotEmpty()) {
+            cachedChannels = result
+            channelsLoadedAt = System.currentTimeMillis()
+        }
+        return result
+    }
+
+    private fun fetchChannelsFromCurrentCatalog(): List<Channel> {
         val categoriesRoot = api.get("/categories") ?: throw IllegalStateException("YacineTV categories unavailable")
         val topCategories = categoriesRoot.optJSONArray("data")?.rows().orEmpty()
         if (topCategories.isEmpty()) return emptyList()
@@ -94,14 +136,9 @@ class Yacine private constructor(
             val topFutures = topCategories.map { row ->
                 CompletableFuture.supplyAsync({ visit(row, 0) }, pool)
             }
-            val result = topFutures
+            return topFutures
                 .flatMap { runCatching { it.join() }.getOrDefault(emptyList()) }
                 .distinctBy { it.ref }
-            if (result.isNotEmpty()) {
-                cachedChannels = result
-                channelsLoadedAt = System.currentTimeMillis()
-            }
-            return result
         } finally {
             pool.shutdownNow()
         }
@@ -117,6 +154,37 @@ class Yacine private constructor(
         }
 
     override fun resolve(eventRef: String): List<Stream> {
+        val direct = resolveOnce(eventRef)
+        if (direct.isNotEmpty()) return direct
+
+        // On-tap self-healing: if a channel ID returned 404 (mid-session ID rotation or stale catalog),
+        // first refresh from the active catalog host (in case it already rotated IDs), and if the ID is
+        // still stale or unplayable, demote that catalog host and refresh from the next healthy host.
+        if (overrideBase.isBlank() && eventRef.startsWith("channel:") && api.lastPlaybackSaw404) {
+            val previous = cachedChannels.firstOrNull { it.ref == eventRef }
+            if (previous != null) {
+                verifiedCatalogBase = null
+                channelsLoadedAt = 0L
+                val firstRefresh = runCatching { loadChannels(verifyHandshake = false) }.getOrDefault(emptyList())
+                val firstMatch = findMatchingChannel(firstRefresh, previous)
+                if (firstMatch != null && firstMatch.ref != eventRef) {
+                    val healed = resolveOnce(firstMatch.ref)
+                    if (healed.isNotEmpty()) return healed
+                }
+                api.demoteCatalogBase(api.activeBaseUrl)
+                api.invalidateRouting()
+                channelsLoadedAt = 0L
+                val secondRefresh = runCatching { loadChannels(verifyHandshake = false) }.getOrDefault(emptyList())
+                val secondMatch = findMatchingChannel(secondRefresh, previous)
+                if (secondMatch != null && secondMatch.ref != eventRef) {
+                    return resolveOnce(secondMatch.ref)
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    private fun resolveOnce(eventRef: String): List<Stream> {
         val path = when {
             eventRef.startsWith("channel:") -> "/channel/${eventRef.substringAfter(':')}"
             eventRef.startsWith("event:") -> "/event/${eventRef.substringAfter(':')}"
@@ -129,7 +197,21 @@ class Yacine private constructor(
             .distinctBy { it.url to it.headers }
     }
 
+    private fun findMatchingChannel(candidates: List<Channel>, target: Channel): Channel? {
+        val targetName = normalizeLabel(target.name)
+        val targetGroup = normalizeLabel(target.group)
+        return candidates.firstOrNull {
+            normalizeLabel(it.name) == targetName && normalizeLabel(it.group) == targetGroup
+        } ?: candidates.firstOrNull {
+            normalizeLabel(it.name) == targetName
+        }
+    }
+
+    private fun normalizeLabel(value: String?): String =
+        value?.trim()?.lowercase(Locale.ROOT)?.replace(Regex("\\s+"), " ").orEmpty()
+
     companion object {
         private const val CHANNEL_CACHE_TTL_MS = 45_000L
+        private const val CATALOG_VERIFY_TTL_MS = 10 * 60_000L
     }
 }

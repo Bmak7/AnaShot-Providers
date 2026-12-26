@@ -405,6 +405,153 @@ class ParsingTest {
     }
 
     @Test
+    fun yacineRoutingParsesObjectBackupsPrefersDirectOverWorkersAndSignsPrivateRouter() {
+        var seenClient: String? = null
+        var seenTs: String? = null
+        var seenSig: String? = null
+        val secret = "0123456789abcdef0123456789abcdef"
+        val nowMs = 1_798_000_000_000L
+
+        val routing = YacineRouting(
+            client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                seenClient = req.header("X-AnaShot-Client")
+                seenTs = req.header("X-AnaShot-Ts")
+                seenSig = req.header("X-AnaShot-Sig")
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{
+                            "schema_version": 1,
+                            "revision": 14,
+                            "api_host": null,
+                            "api_scheme": "http",
+                            "catalog_host": "yacine-catalog.example.workers.dev",
+                            "catalog_scheme": "https",
+                            "playback_host": "de918871.ycnapi.com",
+                            "playback_scheme": "http",
+                            "refresh_seconds": 60,
+                            "recovery": {
+                                "enabled": true,
+                                "catalog_backups": [{"host": "xxx99.ycnapi.com", "scheme": "https"}],
+                                "playback_backups": [{"host": "pb2.ycnapi.com", "scheme": "http"}]
+                            }
+                        }""".toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }.build(),
+            configUrl = "https://public.example/yacine-config.json",
+            clock = { nowMs },
+            privateRouterUrl = "https://private.example/v1/rt",
+            privateRouterSecret = secret,
+            clientId = "anashot"
+        )
+
+        val catalogBases = routing.bases(listOf("https://fallback.example/api"), playback = false)
+        assertEquals("anashot", seenClient)
+        assertEquals("1798000000", seenTs)
+        assertEquals(YacineRouting.hmacSha256Hex(secret, "anashot:1798000000:/v1/rt"), seenSig)
+        assertEquals("https://xxx99.ycnapi.com/api", catalogBases.first())
+        assertTrue(catalogBases.indexOf("https://xxx99.ycnapi.com/api") < catalogBases.indexOf("https://yacine-catalog.example.workers.dev/api"))
+
+        val playbackBases = routing.bases(listOf("http://fb.example/api"), playback = true)
+        assertTrue("http://pb2.ycnapi.com/api" in playbackBases)
+    }
+
+    @Test
+    fun yacineSelfHealsStaleCatalogIdsViaHandshakeAndOnTapRematch() {
+        var rotatedIds = false
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body, ts) = when {
+                url.contains("installations") -> Triple(
+                    200,
+                    """{"fid":"testfid123456789012345","authToken":{"token":"tok","expiresIn":"3600s"}}""",
+                    null
+                )
+                url.contains("firebase:fetch") -> Triple(
+                    200,
+                    """{"state":"UPDATE","entries":{"defaults":"play.example/api"}}""",
+                    null
+                )
+                url.contains("yacine-config.json") -> Triple(
+                    200,
+                    """{"schema_version":1,"revision":14,"catalog_host":"stale-cat.example","catalog_scheme":"https","playback_host":"play.example","playback_scheme":"http","refresh_seconds":60,"recovery":{"catalog_backups":[{"host":"fresh-cat.example","scheme":"https"}]}}""",
+                    null
+                )
+                url == "https://stale-cat.example/api/categories" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":"1","name":"beIN SPORTS (1080P)","child_count":0}]}"""),
+                    "1797883200"
+                )
+                url == "https://stale-cat.example/api/categories/1/channels" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":"111","name":"beIN SPORTS 1"}]}"""),
+                    "1797883200"
+                )
+                url == "https://fresh-cat.example/api/categories" -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"id":"2","name":"beIN SPORTS (1080P)","child_count":0}]}"""),
+                    "1797883200"
+                )
+                url == "https://fresh-cat.example/api/categories/2/channels" -> Triple(
+                    200,
+                    xorEncrypt(
+                        if (!rotatedIds) """{"data":[{"id":"222","name":"beIN SPORTS 1"}]}"""
+                        else """{"data":[{"id":"333","name":"beIN SPORTS 1"}]}"""
+                    ),
+                    "1797883200"
+                )
+                url == "http://play.example/api/channel/111" -> Triple(404, "404 page not found", null)
+                url == "http://play.example/api/channel/222" && !rotatedIds -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"name":"Multi","url":"http://cdn.example/live222.m3u8"}]}"""),
+                    "1797883200"
+                )
+                url == "http://play.example/api/channel/222" && rotatedIds -> Triple(404, "404 page not found", null)
+                url == "http://play.example/api/channel/333" && rotatedIds -> Triple(
+                    200,
+                    xorEncrypt("""{"data":[{"name":"Multi","url":"http://cdn.example/live333.m3u8"}]}"""),
+                    "1797883200"
+                )
+                else -> Triple(404, "not found", null)
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message(if (code == 200) "OK" else "Not Found")
+                .apply { if (ts != null) header("t", ts) }
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val api = YacineApi(
+            baseClient = client,
+            routingConfigUrl = "https://routing.example/yacine-config.json",
+            installationsUrl = "https://fb.example/installations",
+            remoteConfigUrl = "https://fb.example/firebase:fetch"
+        )
+        val provider = Yacine(api)
+
+        // 1. Handshake catches stale-cat.example returning 404 on playback and switches to fresh-cat.example
+        val channels = provider.listChannels()
+        assertEquals(1, channels.size)
+        assertEquals("channel:222", channels.first().ref)
+        assertEquals("https://fresh-cat.example/api", api.activeBaseUrl)
+
+        // 2. Mid-session ID rotation (222 -> 333): tapping old channel:222 self-heals on the same tap!
+        rotatedIds = true
+        val streams = provider.resolve("channel:222")
+        assertEquals(1, streams.size)
+        assertEquals("http://cdn.example/live333.m3u8", streams.first().url)
+    }
+
+    @Test
     fun oscarParsesKickoffTsNsStatusAndScoresOnlyFallback() {
         val now = 1797850000_000L
         val scheduledWithChannel = JSONObject(
