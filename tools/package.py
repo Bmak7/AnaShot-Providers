@@ -38,6 +38,22 @@ def package(item, out):
             jar.writestr(info, dex)
 
 
+def package_jvm(item, out):
+    parts = {item["entry"], *item["shared"]}
+    files = sorted(p for p in classes.glob("*.class") if p.stem.split("$")[0] in parts)
+    if {p.stem for p in files} < parts or not all((classes / (name + ".class")).exists() for name in parts):
+        raise ValueError("Missing classes for " + item["id"])
+    test_paths = {item["id"], item["entry"].lower()}
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as jar:
+        for f in files:
+            data = f.read_bytes()
+            if any(b"127.0.0.1:18731/" + path.encode() in data for path in test_paths):
+                raise ValueError("Local test endpoints cannot be published")
+            info = zipfile.ZipInfo("adapters/" + f.name)
+            info.create_system = 3
+            jar.writestr(info, data)
+
+
 def build(revision, key):
     tag = f"catalog-{revision}"
     output = root / "build" / tag
@@ -45,10 +61,13 @@ def build(revision, key):
     items = []
     for item in json.loads((root / "extensions.json").read_text()):
         path = output / (item["id"] + ".jar")
+        jvm_path = output / (item["id"] + "-jvm.jar")
         package(item, path)
+        package_jvm(item, jvm_path)
         items.append(dict(id=item["id"], name=item["name"], version=item["version"],
                           api=2, minSdk=24, className="adapters." + item["entry"],
                           url=f"{BASE}{tag}/{path.name}", sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                          jvmUrl=f"{BASE}{tag}/{jvm_path.name}", jvmSha256=hashlib.sha256(jvm_path.read_bytes()).hexdigest(),
                           revoked=item.get("revoked", False)))
     manifest = dict(schema=1, revision=revision, expiresUtc=int(time.time() * 1000) + 180 * 86400000,
                     providers=items)
@@ -83,9 +102,29 @@ def build(revision, key):
     print(output)
 
 
+def build_jvm_local(output):
+    output.mkdir(exist_ok=True, parents=True)
+    items = []
+    for item in json.loads((root / "extensions.json").read_text()):
+        jvm_path = output / (item["id"] + "-jvm.jar")
+        package_jvm(item, jvm_path)
+        items.append(dict(id=item["id"], name=item["name"], version=item["version"],
+                          api=2, className="adapters." + item["entry"],
+                          file=jvm_path.name, sha256=hashlib.sha256(jvm_path.read_bytes()).hexdigest(),
+                          revoked=item.get("revoked", False)))
+    (output / "providers-local.json").write_text(json.dumps(dict(providers=items), indent=2))
+    print(output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("revision", type=int)
+    parser.add_argument("revision", type=int, nargs="?")
     parser.add_argument("--key", type=Path)
+    parser.add_argument("--jvm-local", type=Path, help="Build local JVM provider JARs into this directory")
     args = parser.parse_args()
-    build(args.revision, args.key)
+    if args.jvm_local:
+        build_jvm_local(args.jvm_local)
+    elif args.revision is not None:
+        build(args.revision, args.key)
+    else:
+        parser.error("Provide a catalog revision or --jvm-local <dir>")

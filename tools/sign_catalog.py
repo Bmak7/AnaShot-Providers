@@ -54,6 +54,20 @@ def validate(manifest, assets):
         with zipfile.ZipFile(jar) as package:
             if "classes.dex" not in package.namelist():
                 raise ValueError(f"Missing classes.dex for {ident}")
+        if "jvmUrl" in item or "jvmSha256" in item:
+            if not re.fullmatch("[0-9a-f]{64}", item.get("jvmSha256", "")):
+                raise ValueError(f"Invalid JVM digest for {ident}")
+            if not re.fullmatch(re.escape(BASE) + r"[\w.-]+/[\w.-]+-jvm\.jar", item.get("jvmUrl", "")):
+                raise ValueError(f"Expected versioned GitHub release JVM URL for {ident}")
+            jvm_jar = assets / item["jvmUrl"].rsplit("/", 1)[1]
+            if jvm_jar.stat().st_size > 8 * 1024 * 1024:
+                raise ValueError(f"JVM package too large for {ident}")
+            if hashlib.sha256(jvm_jar.read_bytes()).hexdigest() != item["jvmSha256"]:
+                raise ValueError(f"JVM digest mismatch for {ident}")
+            with zipfile.ZipFile(jvm_jar) as jpkg:
+                entry_cls = item["className"].replace(".", "/") + ".class"
+                if entry_cls not in jpkg.namelist():
+                    raise ValueError(f"Missing {entry_cls} in JVM jar for {ident}")
 
 
 if __name__ == "__main__":
