@@ -476,7 +476,7 @@ internal class YacineApi(
     }
 
     companion object {
-        private const val CATALOG_MIRROR_BASE = "https://xxx99.ycnapi.com/api"
+        private const val CATALOG_MIRROR_BASE = "https://xxx004.ycnapi.com/api"
         private const val DEFAULT_BASE = "https://def112.ycnapi.com/api"
         private const val FALLBACK_BASE = "https://deft.yacinelive.com/api"
         private const val PLAYBACK_DEFAULT_BASE = "http://de626417.ycnapi.com/api"
@@ -505,9 +505,9 @@ internal class YacineApi(
         private val CATALOG_APP = RemoteConfigApp(
             appId = "1:692330584196:android:68ea9f0c920aa17904cad1",
             packageName = "ver3.ycntivi.off",
-            certificate = "E404353443FB03A54702D53E2C7563D791D92559",
-            appVersion = "3.4",
-            appBuild = "12",
+            certificate = "81E2354EE2CCF71ADA90394F6C8BF74C66B01DB6",
+            appVersion = "3.1",
+            appBuild = "4",
             defaultBase = DEFAULT_BASE,
             defaultScheme = "https"
         )
