@@ -9,8 +9,11 @@ Independent Android extensions for [AnaShot](https://github.com/Bmak7/AnaShot) o
 | [YacineTV](providers/src/main/kotlin/adapters/Yacine.kt) | Live & upcoming events | Categories & channels | Automatic Firebase Remote Config + routing discovery and payload decryption |
 | [OS TV](providers/src/main/kotlin/adapters/Oscar.kt) | Today’s matches | All paginated channels | Automatic domain discovery, IronGuard headers, and per-installation V3 ECDSA + AES-256-GCM playback session |
 | [GENRAL TV](providers/src/main/kotlin/adapters/Genral.kt) | Today’s fixtures and reported live status | Paginated live channels and category artwork | Automatic endpoint discovery, provider-owned installation identity, and fresh stream resolution |
+| [KoraPlus](providers/src/main/kotlin/adapters/KoraPlus.kt) | Today’s matches, live scores and badges | Match broadcasts only | Opens the official [KoraPlus web player](https://www.kora.plus/tv) for listed live games |
 
-All three extensions use automatic endpoint discovery. An optional custom HTTPS endpoint override is also supported via **Settings → Providers → Configure**.
+KoraPlus uses the public schedule in the device time zone. Run `./gradlew :providers:koraPlusSmoke` to check the live feed. The extension implements API v2 `ScoresOnly`. For an available browser broadcast, it sets `hasStream` and supplies a stable `web:https://` reference to a public watch page. Older hosts display scores only. The extension never stores player sessions or feeds web pages into the native player.
+
+The other three extensions use automatic endpoint discovery. An optional custom HTTPS endpoint override is also supported via **Settings → Providers → Configure**.
 
 GENRAL TV v1 uses Provider API v2, so existing AnaShot 0.6.1 installations receive it through **Settings → Check for updates** without installing another APK. It includes direct HLS/DASH/video streams, the catalog's signed and multi-host routes, and statically resolvable embeds. Variants requiring DRM, a browser runtime, Brightcove, or playlist rewriting are omitted because the current host API cannot describe those capabilities. Films and series are excluded. Live scores and minutes are shown only when the feed reports them; a past kickoff alone does not establish live status.
 

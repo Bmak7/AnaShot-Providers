@@ -75,3 +75,11 @@ tasks.register<JavaExec>("yacineSmoke") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("adapters.YacineSmoke")
 }
+
+tasks.register<JavaExec>("koraPlusSmoke") {
+    description = "Check the public KoraPlus schedule and count available web broadcasts."
+    group = "verification"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("adapters.KoraPlusSmoke")
+}
