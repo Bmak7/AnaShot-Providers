@@ -10,6 +10,13 @@ Independent Android extensions for [AnaShot](https://github.com/Bmak7/AnaShot) o
 | [OS TV](providers/src/main/kotlin/adapters/Oscar.kt) | Today’s matches | All paginated channels | Automatic domain discovery, IronGuard headers, and per-installation V3 ECDSA + AES-256-GCM playback session |
 | [GENRAL TV](providers/src/main/kotlin/adapters/Genral.kt) | Today’s fixtures and reported live status | Paginated live channels and category artwork | Automatic endpoint discovery, provider-owned installation identity, and fresh stream resolution |
 | [KoraPlus](providers/src/main/kotlin/adapters/KoraPlus.kt) | Today’s matches, live scores and badges | Match broadcasts only | Opens the official [KoraPlus web player](https://www.kora.plus/tv) for listed live games |
+| [Drama Live](providers/src/main/kotlin/adapters/DramaLive.kt) | — | User playlist | FG public M3U export or an HTTPS playlist URL |
+
+### Drama Live on AnaShot 0.7.1
+
+On a phone or tablet, refresh the provider catalog in **Settings**. Under **Providers → Drama Live**, tap the configuration icon and save an HTTPS M3U playlist URL. For an FG playlist use `https://fgcode.store/link/api.php/get?code=YOUR_CODE`, replacing `YOUR_CODE` with your own code. This version accepts full HTTPS links only. After configuration, open **Channels → Drama Live**.
+
+The extension reads up to 2,000 direct HTTP(S) channels from a valid M3U export. It starts without a playlist. An unavailable export or a playlist that requires a private player session cannot supply channels. The Android TV interface in 0.7.1 does not expose playlist configuration.
 
 KoraPlus uses the public schedule in the device time zone. Run `./gradlew :providers:koraPlusSmoke` to check the live feed. The extension implements API v2 `ScoresOnly`. For an available browser broadcast, it sets `hasStream` and supplies a stable `web:https://` reference to a public watch page. Older hosts display scores only. The extension never stores player sessions or feeds web pages into the native player.
 
