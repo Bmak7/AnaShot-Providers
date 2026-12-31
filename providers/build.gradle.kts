@@ -83,3 +83,11 @@ tasks.register<JavaExec>("koraPlusSmoke") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("adapters.KoraPlusSmoke")
 }
+
+tasks.register<JavaExec>("dramaLiveSmoke") {
+    description = "Probe DramaLive FG catalogs and direct/redirected HLS manifests without logging playback URLs."
+    group = "verification"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("adapters.DramaLiveSmoke")
+}

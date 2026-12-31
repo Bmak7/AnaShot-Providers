@@ -10,13 +10,19 @@ Independent Android extensions for [AnaShot](https://github.com/Bmak7/AnaShot) o
 | [OS TV](providers/src/main/kotlin/adapters/Oscar.kt) | Today’s matches | All paginated channels | Automatic domain discovery, IronGuard headers, and per-installation V3 ECDSA + AES-256-GCM playback session |
 | [GENRAL TV](providers/src/main/kotlin/adapters/Genral.kt) | Today’s fixtures and reported live status | Paginated live channels and category artwork | Automatic endpoint discovery, provider-owned installation identity, and fresh stream resolution |
 | [KoraPlus](providers/src/main/kotlin/adapters/KoraPlus.kt) | Today’s matches, live scores and badges | Match broadcasts only | Opens the official [KoraPlus web player](https://www.kora.plus/tv) for listed live games |
-| [Drama Live](providers/src/main/kotlin/adapters/DramaLive.kt) | — | User playlist | FG public M3U export or an HTTPS playlist URL |
+| [Drama Live](providers/src/main/kotlin/adapters/DramaLive.kt) | — | Grouped FG live channels or a custom playlist | Native FG catalog, fresh primary/backup servers, HLS segment URL rules |
 
-### Drama Live on AnaShot 0.7.1
+### Drama Live v3
 
-On a phone or tablet, refresh the provider catalog in **Settings**. Under **Providers → Drama Live**, tap the configuration icon and save an HTTPS M3U playlist URL. For an FG playlist use `https://fgcode.store/link/api.php/get?code=YOUR_CODE`, replacing `YOUR_CODE` with your own code. This version accepts full HTTPS links only. After configuration, open **Channels → Drama Live**.
+The provider starts with FG code `232425` and reads Drama Live 13.0.4's native catalog. It refreshes catalog and redirect locations from server settings, resolves each channel freshly, and keeps primary/backup quality labels and playback headers. This replaces the unavailable public M3U export for FG codes.
 
-The extension reads up to 2,000 direct HTTP(S) channels from a valid M3U export. It starts without a playlist. An unavailable export or a playlist that requires a private player session cannot supply channels. The Android TV interface in 0.7.1 does not expose playlist configuration.
+Refresh the signed provider catalog after a release, then open **Channels → Drama Live**. Configuration is optional. Newer host configuration screens accept a bare FG code or an older `fgcode.org/CODE` link. Hosts that require HTTPS configuration can use `https://fgcode.store/link/api.php/get?code=YOUR_CODE`; the extension recognizes this as a native FG code. A different full HTTPS playlist URL still uses the existing M3U parser, including VLC options, URL-suffix headers, groups and cold playback resolution.
+
+AnaShot API v2 displays at most 2,000 channels. The native provider loads the leading twelve FG categories (most watched, regional, sports and Arabic TV groups) and interleaves them within that limit so a large country catalog cannot crowd out the remaining groups. The catalog is cached for two minutes; HTTP 429 responses honor the service’s retry interval. Loading all 265 FG topics at once exceeds the service’s request budget and the flat v2 host cannot offer AnaStream’s category-on-demand interface. It carries opaque channel IDs through to playback and fetches transient stream URLs only when resolving a channel. Films, series and match schedules are outside this channel provider.
+
+For advanced HLS streams with `.html` playlists and segment URL replacement rules, a provider-owned loopback relay serves rewritten manifests and streams segments without buffering them in full. It supports nested playlists, byte ranges and origin-scoped credentials. The relay is bound to `127.0.0.1`, uses opaque routes, bounds sessions, routes, request headers and concurrency, and closes after ten idle minutes. Existing host API DTOs do not change. Unsupported DRM and obvious web-only descriptors are omitted while their playable backups remain available.
+
+Run `./gradlew :providers:dramaLiveSmoke` separately for live FG catalog, direct HLS, redirected HLS and rewritten segment HEAD checks. These checks print counts/status codes without exposing transient playback URLs. Unit tests remain offline.
 
 KoraPlus uses the public schedule in the device time zone. Run `./gradlew :providers:koraPlusSmoke` to check the live feed. The extension implements API v2 `ScoresOnly`. For an available browser broadcast, it sets `hasStream` and supplies a stable `web:https://` reference to a public watch page. Older hosts display scores only. The extension never stores player sessions or feeds web pages into the native player.
 
